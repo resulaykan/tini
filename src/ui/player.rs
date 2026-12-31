@@ -52,7 +52,7 @@ impl App {
             actions.push(Action::PlayerPage(!self.player_page));
         }
         let y = bar.center().y;
-        let total = track.seconds.map_or(0.0, f64::from);
+        let total = self.active_seconds().map_or(0.0, f64::from);
         let position = match self.scrub {
             Some(at) => f64::from(at) * total,
             None => self.position().min(total),
@@ -384,27 +384,147 @@ impl App {
     pub(super) fn player_page_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let area = ui.max_rect().shrink2(vec2(PADDING + 8.0, 0.0));
         let Some(track) = self.current_track().cloned() else { return };
+        #[cfg(target_os = "macos")]
+        let theater = self.video_mode && self.video_theater;
+        #[cfg(not(target_os = "macos"))]
+        let theater = false;
+
         let panel = (area.width() * 0.42).clamp(380.0, 620.0);
-        let (left, right) = area.split_left_right_at_x(area.right() - panel);
+        let (left, right) = if theater {
+            (area, Rect::NOTHING)
+        } else {
+            area.split_left_right_at_x(area.right() - panel)
+        };
+
+        #[cfg(target_os = "macos")]
+        let show_video = self.video_mode;
+        #[cfg(not(target_os = "macos"))]
+        let show_video = false;
 
         let liked = self.just_liked(&track.id);
-        // Görselleştirici açıksa kapağın altında ona yer kalsın.
-        let below = if self.settings.visualizer { 84.0 } else { 0.0 };
-        let side = (left.width() - 48.0).min(left.height() - 64.0 - below).max(80.0).floor();
-        let cover = pos2(left.left() + (left.width() - 48.0) / 2.0, left.center().y - below / 2.0);
-        let cover = Rect::from_center_size(cover, vec2(side, side));
-        let button = ui.interact(cover, ui.scope_id().with("cover"), Sense::click());
-        let mut kit = kit!(self, actions);
-        kit.cover(ui, track.thumb.as_deref(), cover);
-        if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            kit.actions.push(Action::Toggle);
+        // Görselleştirici açıksa (ve video modunda değilse) kapağın altında ona yer kalsın.
+        let below = if self.settings.visualizer && !show_video { 84.0 } else { 0.0 };
+
+        #[cfg(target_os = "macos")]
+        let toggle_h = 44.0;
+        #[cfg(not(target_os = "macos"))]
+        let toggle_h = 0.0;
+
+        #[cfg(target_os = "macos")]
+        {
+            let center_x = if theater { left.center().x } else { left.left() + (left.width() - 48.0) / 2.0 };
+            let bar_y = left.top() + 26.0;
+            video_mode_bar(ui, pos2(center_x, bar_y), self.video_mode, self.video_theater, actions);
         }
-        if let Some(t) = liked {
-            big_thumb(ui, cover, t);
+
+        if show_video {
+            #[cfg(target_os = "macos")]
+            {
+                let pad_r = if theater { 0.0 } else { 48.0 };
+                let avail_w = (left.width() - pad_r).max(160.0);
+                let avail_h = (left.height() - toggle_h - 40.0 - below).max(90.0);
+                let mut w = avail_w;
+                let mut h = (w * 9.0 / 16.0).floor();
+                if h > avail_h {
+                    h = avail_h.floor();
+                    w = (h * 16.0 / 9.0).floor();
+                }
+                let cx = if theater { left.center().x } else { left.left() + (left.width() - pad_r) / 2.0 };
+                let cy = left.top() + toggle_h + (left.height() - toggle_h - below) / 2.0;
+                let frame = Rect::from_center_size(pos2(cx.round(), cy.round()), vec2(w, h));
+                self.video_rect = Some(frame);
+
+                let c = colors();
+                let round = CornerRadius::same(12);
+                ui.painter().rect_filled(frame, round, Color32::from_rgb(13, 13, 15));
+                ui.painter().rect_stroke(frame, round, Stroke::new(1.0, c.over(22)), StrokeKind::Inside);
+
+                let av_status = self.video_player.status();
+                let mut retry_clicked = false;
+                let failed_msg = match (&self.video_state, av_status) {
+                    (Lazy::Missing(err), _) => Some(err.as_str()),
+                    (Lazy::Ready(_), crate::video::Status::Failed) => Some("Video oynatılamadı"),
+                    _ => None,
+                };
+                if let Some(err) = failed_msg {
+                    let center = frame.center();
+                    ui.painter().text(
+                        center - vec2(0.0, 14.0),
+                        Align2::CENTER_CENTER,
+                        err,
+                        fonts::regular(14.0),
+                        c.muted,
+                    );
+                    let retry = Rect::from_center_size(center + vec2(0.0, 20.0), vec2(124.0, 32.0));
+                    let r = ui.interact(retry, ui.scope_id().with("retry_video"), Sense::click());
+                    ui.painter().rect_filled(
+                        retry,
+                        CornerRadius::same(16),
+                        c.over(if r.hovered() { 34 } else { 20 }),
+                    );
+                    ui.painter().text(
+                        retry.center(),
+                        Align2::CENTER_CENTER,
+                        "Tekrar dene",
+                        fonts::bold(13.0),
+                        c.text,
+                    );
+                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        retry_clicked = true;
+                        actions.push(Action::RetryVideo);
+                    }
+                } else if !matches!((&self.video_state, av_status), (Lazy::Ready(_), crate::video::Status::Ready)) {
+                    spinner(ui, frame.center() - vec2(0.0, 12.0), 26.0, c.accent);
+                    ui.painter().text(
+                        frame.center() + vec2(0.0, 18.0),
+                        Align2::CENTER_CENTER,
+                        "Video yükleniyor…",
+                        fonts::regular(13.0),
+                        c.muted,
+                    );
+                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                }
+
+                // Tıklama alanı düğmeden sonra tanımlanır ki "Tekrar dene" tıklamasını çalmasın.
+                let button = ui.interact(frame, ui.scope_id().with("video"), Sense::click());
+                if !retry_clicked && button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    actions.push(Action::Toggle);
+                }
+
+                if let Some(t) = liked
+                    && av_status != crate::video::Status::Ready
+                {
+                    big_thumb(ui, frame, t);
+                }
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                self.video_rect = None;
+            }
+            let side = (left.width() - 48.0).min(left.height() - toggle_h - 64.0 - below).max(80.0).floor();
+            let cover = pos2(
+                left.left() + (left.width() - 48.0) / 2.0,
+                left.top() + toggle_h + (left.height() - toggle_h - below) / 2.0,
+            );
+            let cover = Rect::from_center_size(cover, vec2(side, side));
+            let button = ui.interact(cover, ui.scope_id().with("cover"), Sense::click());
+            let mut kit = kit!(self, actions);
+            kit.cover(ui, track.thumb.as_deref(), cover);
+            if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                kit.actions.push(Action::Toggle);
+            }
+            if let Some(t) = liked {
+                big_thumb(ui, cover, t);
+            }
+            if self.settings.visualizer {
+                let min = pos2(cover.left(), cover.bottom() + 20.0);
+                self.visualizer(ui, Rect::from_min_size(min, vec2(side, 64.0)));
+            }
         }
-        if self.settings.visualizer {
-            let min = pos2(cover.left(), cover.bottom() + 20.0);
-            self.visualizer(ui, Rect::from_min_size(min, vec2(side, 64.0)));
+
+        if theater {
+            return;
         }
 
         let (tabs, body) = right.split_top_bottom_at_y(right.top() + 60.0);
@@ -644,5 +764,67 @@ fn time_bubble(ui: &Ui, line: Rect, at: f32, time: String) {
     painter.galley(rect.min + vec2(8.0, 4.0), text, c.text);
     if ui.input(|i| i.pointer.is_moving()) {
         ui.ctx().request_repaint_after(Duration::from_millis(16)); // fareyi geriden izlemesin
+    }
+}
+
+/// Oynatıcı sayfasında Şarkı / Video geçiş kapsülü ve geniş ekran (tiyatro) düğmesi.
+#[cfg(target_os = "macos")]
+fn video_mode_bar(
+    ui: &Ui,
+    center: Pos2,
+    video_mode: bool,
+    theater: bool,
+    actions: &mut Vec<Action>,
+) {
+    let c = colors();
+    const PILL_W: f32 = 156.0;
+    const PILL_H: f32 = 32.0;
+    let pill = Rect::from_center_size(center, vec2(PILL_W, PILL_H));
+    ui.painter().rect(
+        pill,
+        CornerRadius::same(16),
+        c.over(18),
+        Stroke::new(1.0, c.over(26)),
+        StrokeKind::Inside,
+    );
+
+    let (left, right) = pill.shrink(2.0).split_left_right_at_x(pill.center().x);
+    for (rect, label, is_video) in [(left, "Şarkı", false), (right, "Video", true)] {
+        let active = video_mode == is_video;
+        let resp = ui.interact(rect, ui.scope_id().with(("vmode", is_video)), Sense::click());
+        if active {
+            ui.painter().rect_filled(rect, CornerRadius::same(14), c.over(46));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(14), c.over(18));
+        }
+        let font = if active { fonts::bold(13.0) } else { fonts::regular(13.0) };
+        let color = if active || resp.hovered() { c.text } else { c.muted };
+        ui.painter().text(rect.center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, label, font, color);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
+            actions.push(Action::VideoMode(is_video));
+        }
+    }
+
+    if video_mode {
+        let btn = Rect::from_center_size(pos2(pill.right() + 24.0, center.y), vec2(32.0, 32.0));
+        let resp = ui.interact(btn, ui.scope_id().with("vtheater"), Sense::click());
+        let bg = if theater {
+            c.over(42)
+        } else if resp.hovered() {
+            c.over(24)
+        } else {
+            c.over(14)
+        };
+        ui.painter().circle_filled(btn.center(), 16.0, bg);
+        let (icon, hint) = if theater {
+            (icons::RESTORE, "Normal görünüm")
+        } else {
+            (icons::MAXIMIZE, "Videoyu genişlet")
+        };
+        let color = if theater || resp.hovered() { c.text } else { c.muted };
+        icons::paint(ui, icon, btn.center(), 15.0, color);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+            actions.push(Action::VideoTheater(!theater));
+        }
     }
 }

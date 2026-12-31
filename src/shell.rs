@@ -267,6 +267,13 @@ impl<S: Screen> Shell<S> {
             attributes = attributes.with_position(PhysicalPosition::new(x, y));
         }
         let window = Rc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            unsafe extern "C" {
+                fn tini_macos_match_window_colorspace();
+            }
+            tini_macos_match_window_colorspace();
+        }
         let input = egui_winit::State::new(
             self.ctx.clone(),
             ViewportId::ROOT,
@@ -368,6 +375,8 @@ impl<S: Screen> Shell<S> {
             return event_loop.exit();
         };
         open.window.set_visible(false);
+        #[cfg(target_os = "macos")]
+        crate::video::hide_overlay();
         open.hidden = true;
         open.output = None; // görünmeyen pencerenin resmi bellekte durmasın
         self.renderer.forget();
@@ -416,6 +425,8 @@ impl<S: Screen> Shell<S> {
         let (Some(width), Some(height), false) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height), away)
         else {
+            #[cfg(target_os = "macos")]
+            crate::video::hide_overlay();
             let output = self.ctx.run_logic(&input, |ctx| self.screen.logic(ctx));
             let commands = output.viewport_commands.into_values().flatten().collect();
             return self.obey(event_loop, commands);

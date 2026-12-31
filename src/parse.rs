@@ -153,9 +153,18 @@ pub fn parse_extras(page: &Value) -> Extras {
     let panel = first(page, "playlistPanelRenderer");
     let rows = panel.and_then(|p| p["contents"].as_array()).into_iter().flatten();
     let tracks = rows.filter_map(|row| {
-        // Klibi de olan şarkılar sarmalanmış gelir; asıl olan ilki.
-        let wrapped = row.pointer("/playlistPanelVideoWrapperRenderer/primaryRenderer");
-        parse_queue_row(wrapped.unwrap_or(row).get("playlistPanelVideoRenderer")?)
+        // Klibi de olan şarkılar sarmalanmış gelir; asıl olan ilki, karşılığı klibi.
+        let wrapper = row.get("playlistPanelVideoWrapperRenderer");
+        let primary = wrapper.and_then(|w| w.get("primaryRenderer")).unwrap_or(row);
+        let mut track = parse_queue_row(primary.get("playlistPanelVideoRenderer")?)?;
+        if let Some(counterpart) = wrapper.and_then(|w| {
+            w.pointer("/counterpart/0/counterpartRenderer/playlistPanelVideoRenderer/videoId")
+                .and_then(Value::as_str)
+        }) && counterpart != track.id
+        {
+            track.video_id = Some(counterpart.to_owned());
+        }
+        Some(track)
     });
     let mut links = Vec::new();
     all(page, "browseEndpoint", &mut links);
@@ -740,5 +749,35 @@ mod tests {
         assert_eq!(parse_spoken_duration(" • 7 dk. 8 sn."), Some(428));
         assert_eq!(parse_spoken_duration("1 sa. 2 dk."), Some(3720));
         assert_eq!(parse_spoken_duration("483 görüntüleme"), None);
+    }
+
+    #[test]
+    fn counterpart_video_id_is_extracted_from_wrapper() {
+        let page = json!({
+            "playlistPanelRenderer": {
+                "contents": [{
+                    "playlistPanelVideoWrapperRenderer": {
+                        "primaryRenderer": {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "ATV_123",
+                                "title": { "runs": [plain("Instant Crush")] },
+                                "lengthText": { "runs": [plain("5:37")] }
+                            }
+                        },
+                        "counterpart": [{
+                            "counterpartRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "OMV_456"
+                                }
+                            }
+                        }]
+                    }
+                }]
+            }
+        });
+        let extras = parse_extras(&page);
+        assert_eq!(extras.tracks.len(), 1);
+        assert_eq!(extras.tracks[0].id, "ATV_123");
+        assert_eq!(extras.tracks[0].video_id.as_deref(), Some("OMV_456"));
     }
 }

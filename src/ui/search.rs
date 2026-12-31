@@ -15,7 +15,7 @@ use crate::theme::colors;
 /// Öneri listesinin durumu.
 #[derive(Default)]
 pub struct Dropdown {
-    open: bool,
+    pub(super) open: bool,
     /// Ok tuşlarıyla gelinen satır.
     picked: Option<usize>,
 }

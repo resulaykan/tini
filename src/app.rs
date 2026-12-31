@@ -214,6 +214,12 @@ pub enum Action {
     #[cfg(target_os = "macos")]
     SignInWithBrave,
     SignOut,
+    #[cfg(target_os = "macos")]
+    VideoMode(bool),
+    #[cfg(target_os = "macos")]
+    VideoTheater(bool),
+    #[cfg(target_os = "macos")]
+    RetryVideo,
     /// Kullanıcı buna tıklayacak gibi duruyor; adresini şimdiden buldur.
     Hint(String),
 }
@@ -272,6 +278,8 @@ enum Msg {
     SetUp(Result<(), String>),
     Cover(Key, Picture),
     Player(u64, Event),
+    #[cfg(target_os = "macos")]
+    Video(String, Result<crate::video::ResolvedVideo, String>),
 }
 
 /// Mesajı gönderir ve uyuyan arayüzü uyandırır.
@@ -427,6 +435,20 @@ pub struct App {
     astray: bool,
     pub(crate) graphics: Graphics,
     pub(crate) player_page: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) video_mode: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) video_theater: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) video_state: Lazy<crate::video::ResolvedVideo>,
+    #[cfg(target_os = "macos")]
+    pub(crate) video_player: crate::video::VideoPlayer,
+    #[cfg(target_os = "macos")]
+    pub(crate) video_rect: Option<egui::Rect>,
+    #[cfg(target_os = "macos")]
+    video_clip_id: Option<String>,
+    #[cfg(target_os = "macos")]
+    video_clip_seconds: Option<u32>,
     pub(crate) tab: Tab,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) suggestions: Suggestions,
@@ -562,6 +584,20 @@ impl App {
             astray: false,
             graphics: Graphics::Cpu,
             player_page: false,
+            #[cfg(target_os = "macos")]
+            video_mode: false,
+            #[cfg(target_os = "macos")]
+            video_theater: false,
+            #[cfg(target_os = "macos")]
+            video_state: Lazy::NotAsked,
+            #[cfg(target_os = "macos")]
+            video_player: crate::video::VideoPlayer::default(),
+            #[cfg(target_os = "macos")]
+            video_rect: None,
+            #[cfg(target_os = "macos")]
+            video_clip_id: None,
+            #[cfg(target_os = "macos")]
+            video_clip_seconds: None,
             tab: Tab::Queue,
             dialog: None,
             suggestions: Suggestions::default(),
@@ -723,11 +759,15 @@ impl App {
                 Some(_) => self.apply(Action::Seek(0.0)),
                 None => {}
             },
-            Action::Seek(secs) => match self.phase {
-                Phase::Playing | Phase::Paused => self.player.seek(secs),
-                Phase::Idle if self.current.is_some() => self.resume_at = Some(secs),
-                _ => {}
-            },
+            Action::Seek(secs) => {
+                #[cfg(target_os = "macos")]
+                self.video_player.seek(secs);
+                match self.phase {
+                    Phase::Playing | Phase::Paused => self.player.seek(secs),
+                    Phase::Idle if self.current.is_some() => self.resume_at = Some(secs),
+                    _ => {}
+                }
+            }
             Action::Volume(volume) => {
                 self.settings.volume = volume;
                 self.player.set_volume(volume);
@@ -789,6 +829,10 @@ impl App {
                     self.load_extras(); // geçen seferden kalan şarkının sözleri de gelsin
                 }
                 self.load_tab();
+                #[cfg(target_os = "macos")]
+                if self.player_page && self.video_mode {
+                    self.load_video();
+                }
             }
             Action::Tab(tab) => {
                 self.tab = tab;
@@ -829,6 +873,16 @@ impl App {
             #[cfg(target_os = "macos")]
             Action::SignInWithBrave => self.sign_in(crate::brave::sign_in),
             Action::SignOut => self.sign_out(),
+            #[cfg(target_os = "macos")]
+            Action::VideoMode(on) => self.set_video_mode(on),
+            #[cfg(target_os = "macos")]
+            Action::VideoTheater(on) => self.video_theater = on && self.video_mode,
+            #[cfg(target_os = "macos")]
+            Action::RetryVideo => {
+                self.video_player.stop();
+                self.video_state = Lazy::NotAsked;
+                self.load_video();
+            }
             Action::Hint(id) => self.hint(id),
         }
     }
@@ -919,6 +973,10 @@ impl App {
                 });
                 self.extras = Some(extras);
                 self.load_tab();
+                #[cfg(target_os = "macos")]
+                if self.video_mode && self.player_page {
+                    self.load_video();
+                }
             }
             Msg::Tuned(id, outcome) if self.is_current(&id) => match outcome {
                 Ok(extras) => {
@@ -1083,6 +1141,12 @@ impl App {
                 },
             },
             Msg::Player(_, Event::Failed(e)) => self.try_next_source(e),
+            #[cfg(target_os = "macos")]
+            Msg::Video(id, outcome) if self.is_current(&id) && self.video_mode => {
+                self.receive_video(outcome);
+            }
+            #[cfg(target_os = "macos")]
+            Msg::Video(..) => {}
         }
     }
 
@@ -1146,7 +1210,7 @@ impl App {
         if self.guessing.as_ref() == Some(&id) {
             self.guessing = None;
         }
-        let wanted = self.phase == Phase::Loading && self.is_current(&id);
+        let wanted = self.phase == Phase::Loading && self.is_playing_stream(&id);
         match outcome {
             Ok(info) => {
                 if !wanted {
@@ -1199,7 +1263,7 @@ impl App {
         let reached = self.player.position();
         self.resume_at = Some(reached).filter(|&s| s > 1.0).or(self.resume_at);
         self.continues = true;
-        if let Some(id) = self.current_track().map(|t| t.id.clone()) {
+        if let Some(id) = self.playback_id() {
             self.addresses.remove(&id);
             self.phase = Phase::Loading;
             self.find_address(id, next);
@@ -1292,6 +1356,11 @@ impl App {
     }
 
     fn back(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.dialog.is_none() && self.player_page && self.video_theater {
+            self.video_theater = false;
+            return;
+        }
         if self.dialog.take().is_some() || std::mem::take(&mut self.player_page) {
             return;
         }
@@ -1659,6 +1728,118 @@ impl App {
         self.current_track().is_some_and(|track| track.id == id)
     }
 
+    fn playback_id(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if let Some(clip) = &self.video_clip_id {
+            return Some(clip.clone());
+        }
+        self.current_track().map(|t| t.id.clone())
+    }
+
+    fn is_playing_stream(&self, id: &str) -> bool {
+        self.playback_id().as_deref() == Some(id)
+    }
+
+    pub(crate) fn active_seconds(&self) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        if let Some(secs) = self.video_clip_seconds {
+            return Some(secs);
+        }
+        self.current_track().and_then(|t| t.seconds)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reset_video(&mut self) {
+        self.video_player.stop();
+        self.video_state = Lazy::NotAsked;
+        self.video_clip_id = None;
+        self.video_clip_seconds = None;
+        self.video_rect = None;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load_video(&mut self) {
+        if !self.video_mode || !self.player_page || !matches!(self.video_state, Lazy::NotAsked) {
+            return;
+        }
+        let Some(track) = self.current_track().cloned() else { return };
+        let id = track.id.clone();
+        let client = self.client.clone();
+        self.video_state = Lazy::Loading;
+        self.outbox.run(move || Msg::Video(id, crate::video::resolve(&client, &track)));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_video_mode(&mut self, on: bool) {
+        if self.video_mode == on {
+            return;
+        }
+        self.video_mode = on;
+        if !on {
+            self.video_theater = false;
+            self.video_player.stop();
+            self.video_state = Lazy::NotAsked;
+            self.video_clip_seconds = None;
+            if self.video_clip_id.take().is_some() {
+                let pos = self.position();
+                let start = match self.current_track().and_then(|t| t.seconds) {
+                    Some(s) if pos >= f64::from(s) - 2.0 => 0.0,
+                    _ => pos,
+                };
+                self.resume_at = Some(start);
+                self.continues = true;
+                self.phase = Phase::Loading;
+                self.load_current();
+            }
+        } else {
+            self.video_state = Lazy::NotAsked;
+            self.load_video();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn receive_video(&mut self, outcome: Result<crate::video::ResolvedVideo, String>) {
+        match outcome {
+            Ok(resolved) => {
+                let pos = self.position();
+                let start = match resolved.seconds {
+                    Some(s) if pos >= f64::from(s) - 2.0 => 0.0,
+                    _ => pos,
+                };
+                self.video_player.load(&resolved.url, &resolved.user_agent, start);
+                if resolved.switched {
+                    self.video_clip_id = Some(resolved.video_id.clone());
+                    self.video_clip_seconds = resolved.seconds;
+                    if matches!(self.phase, Phase::Playing | Phase::Paused | Phase::Loading) {
+                        self.resume_at = Some(start);
+                        self.continues = true;
+                        self.phase = Phase::Loading;
+                        self.load_current();
+                    }
+                }
+                self.video_state = Lazy::Ready(resolved);
+            }
+            Err(e) => self.video_state = Lazy::Missing(e),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_video(&self, can_show: bool) {
+        let ready = matches!(self.video_state, Lazy::Ready(_));
+        let playing = self.phase == Phase::Playing;
+        let audio_secs = match self.scrub {
+            Some(at) => f64::from(at) * self.active_seconds().map_or(0.0, f64::from),
+            None => self.position(),
+        };
+        self.video_player.sync(
+            can_show && ready,
+            self.video_rect,
+            playing && self.scrub.is_none(),
+            audio_secs,
+            self.settings.speed,
+        );
+    }
+
     fn play(&mut self, index: usize) {
         self.close_listening();
         self.open(index, None);
@@ -1669,6 +1850,10 @@ impl App {
         self.player.stop();
         self.lined_up = None;
         self.point_at(index);
+        #[cfg(target_os = "macos")]
+        if self.video_mode && matches!(self.video_state, Lazy::Ready(_)) {
+            self.video_player.seek(from.unwrap_or(0.0));
+        }
         (self.resume_at, self.continues) = (from, from.is_some());
         self.phase = Phase::Loading;
         (self.kbps, self.has_high) = (None, None);
@@ -1684,6 +1869,8 @@ impl App {
             self.lyrics = Lazy::NotAsked;
             self.translation = Lazy::NotAsked;
             self.related = Lazy::NotAsked;
+            #[cfg(target_os = "macos")]
+            self.reset_video();
         }
         self.current = Some(index);
         self.scrub = None;
@@ -1697,6 +1884,11 @@ impl App {
             self.premium = Some(true);
         }
         self.source = info.source;
+        #[cfg(target_os = "macos")]
+        if self.video_clip_id.is_some() {
+            self.video_clip_seconds = self.video_clip_seconds.or(info.seconds);
+            return;
+        }
         // Ana sayfadaki şarkıların süresi yazmıyor; adresten öğreniyoruz.
         if let Some(track) = self.current.and_then(|i| self.queue.get_mut(i)) {
             track.seconds = track.seconds.or(info.seconds);
@@ -1719,7 +1911,7 @@ impl App {
         if self.lined_up.take().is_some() {
             self.player.call_off();
         }
-        let seconds = self.current_track().and_then(|track| track.seconds);
+        let seconds = self.active_seconds();
         let (Some(next), Some(seconds), Phase::Playing) = (next, seconds, &self.phase) else { return };
         // Ayarlar duyulan saniyeyi söylüyor; hızlı çalan şarkı o sürede daha çok yol alır.
         let speed = f64::from(self.settings.speed);
@@ -1767,7 +1959,7 @@ impl App {
 
     /// Adres hazırsa çalmaya başlar, değilse buldurur; bulununca tekrar buraya gelinir.
     fn load_current(&mut self) {
-        let Some(id) = self.current_track().map(|t| t.id.clone()) else { return };
+        let Some(id) = self.playback_id() else { return };
         match self.addresses.get(&id) {
             Some(Address::Ready(info)) if info.is_fresh() => {
                 let info = info.clone();
@@ -2019,6 +2211,8 @@ impl App {
                     self.lined_up = None;
                     self.current = None;
                     self.player_page = false;
+                    #[cfg(target_os = "macos")]
+                    self.reset_video();
                     self.phase = Phase::Idle;
                 }
             }
@@ -2087,6 +2281,7 @@ fn complete(track: &mut Track, full: &Track) {
     fill(&mut track.album_id, &full.album_id);
     fill(&mut track.seconds, &full.seconds);
     fill(&mut track.saved, &full.saved);
+    fill(&mut track.video_id, &full.video_id);
 }
 
 /// Fisher-Yates karıştırması.
@@ -2118,6 +2313,10 @@ impl Screen for App {
             tray.follow(self.current_track(), &self.phase, self.has_next(), self.settings.glow);
         }
         self.share();
+        #[cfg(target_os = "macos")]
+        if !self.player_page || !self.video_mode {
+            self.video_player.sync(false, None, false, 0.0, self.settings.speed);
+        }
         self.remember(false);
     }
 

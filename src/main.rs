@@ -7,6 +7,8 @@ mod app;
 mod autostart;
 #[cfg(target_os = "macos")]
 mod brave;
+#[cfg(target_os = "macos")]
+mod video;
 mod covers;
 mod discord;
 mod equalizer;

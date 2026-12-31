@@ -42,6 +42,8 @@ pub struct Track {
     /// Kitaplıkta mı? `None`: bilinmiyor ya da eklenemez (klip, podcast…).
     pub saved: Option<bool>,
     pub origin: Option<Origin>,
+    /// Şarkının resmi video karşılığı (YouTube Music `counterpart`), varsa.
+    pub video_id: Option<String>,
 }
 
 /// Satırı bulunduğu yerden çıkarmaya yarayan anahtar.

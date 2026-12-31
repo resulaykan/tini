@@ -96,6 +96,10 @@ impl Look {
 impl App {
     pub(crate) fn draw(&mut self, ui: &mut Ui) -> Vec<Action> {
         theme::choose(ui.ctx(), &self.settings);
+        #[cfg(target_os = "macos")]
+        {
+            self.video_rect = None;
+        }
         let mut actions = Vec::new();
         self.shortcuts(ui, &mut actions);
 
@@ -141,9 +145,24 @@ impl App {
         window_edges(ui, window);
         self.dialog_view(ui, &mut actions);
 
+        #[cfg(target_os = "macos")]
+        {
+            let dropdown = self.look.dropdown.open && !self.suggestions.list.is_empty();
+            let can_show = self.video_mode
+                && self.player_page
+                && page >= 0.99
+                && self.dialog.is_none()
+                && !Popup::is_any_open(ui.ctx())
+                && !dropdown;
+            self.sync_video(can_show);
+            if can_show && self.video_player.status() != crate::video::Status::Ready {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
         if self.phase == Phase::Playing {
-            // Süre göstergesi için saniyede 4 kare yeter; arkada duruyorsa 1 kare.
-            let wait = if ui.input(|i| i.focused) { 250 } else { 1000 };
+            // Süre göstergesi için saniyede 2 kare yeter; arkada duruyorsa 1 kare.
+            let wait = if ui.input(|i| i.focused) { 500 } else { 1000 };
             ui.ctx().request_repaint_after(Duration::from_millis(wait));
         }
         actions
@@ -188,6 +207,10 @@ impl App {
             (Key::Q, Action::PlayerPage(!self.player_page)),
         ];
         actions.extend(simple.into_iter().filter(|(key, _)| pressed(*key)).map(|(_, action)| action));
+        #[cfg(target_os = "macos")]
+        if self.player_page && pressed(Key::V) {
+            actions.push(Action::VideoMode(!self.video_mode));
+        }
         if pressed(Key::R) {
             let repeat = self.settings.repeat.next();
             actions.push(Action::Change(Settings { repeat, ..self.settings.clone() }));

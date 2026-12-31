@@ -1,9 +1,13 @@
 // Native macOS AppKit (NSStatusBar menü çubuğu) ve MediaPlayer (medya tuşları + Şimdi Çalıyor) köprüsü.
 
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -301,6 +305,18 @@ void tini_macos_activate_app(void) {
     });
 }
 
+// softbuffer CGImage'leri DeviceRGB ile üretiyor; pencere rengi de eşleşince
+// CoreGraphics geniş gamutlu monitörlerde her karede CPU vImage dönüşümü yapmıyor.
+void tini_macos_match_window_colorspace(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSWindow *w in [NSApp windows]) {
+            if ([w.title isEqualToString:@"Tını"]) {
+                w.colorSpace = [NSColorSpace deviceRGBColorSpace];
+            }
+        }
+    });
+}
+
 // Anahtar Zinciri'ndeki bir parolayı okur. macOS gerekirse kullanıcıya Tını'nın adıyla sorar;
 // o sırada çağıran thread bekler. Dönen değer 0 ise `out` doludur.
 int32_t tini_macos_keychain_password(const char *name, const char *account, uint8_t *out, size_t size, size_t *length) {
@@ -400,5 +416,258 @@ void tini_macos_start_window_drag(void) {
     if (ev) {
         [win performWindowDragWithEvent:ev];
     }
+}
+
+// ---------------- Native Hardware Video Player (AVFoundation) ----------------
+// Status enum: 0=Empty, 1=Loading, 2=Ready, 3=Failed
+
+@interface TiniVideoView : NSView
+@property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@end
+
+@implementation TiniVideoView
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor colorWithWhite:0.05 alpha:1.0].CGColor;
+        self.layer.cornerRadius = 12.0;
+        self.layer.masksToBounds = YES;
+        self.playerLayer = [AVPlayerLayer layer];
+        self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        self.playerLayer.frame = self.bounds;
+        self.playerLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [self.layer addSublayer:self.playerLayer];
+    }
+    return self;
+}
+
+- (void)layout {
+    [super layout];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.playerLayer.frame = self.bounds;
+    [CATransaction commit];
+}
+
+// Tüm tıklama/hover olayları egui'ye geçsin (oynat/duraklat, kısayollar, sürükleme).
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+
+@end
+
+@interface TiniVideoController : NSObject
+@property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic, strong) TiniVideoView *view;
+@property (nonatomic, assign) double lastSeekAt;
+@property (nonatomic, assign) BOOL seeking;
+@end
+
+@implementation TiniVideoController
+
+- (NSWindow *)mainWindow {
+    for (NSWindow *w in [NSApp windows]) {
+        if ([w.title isEqualToString:@"Tını"]) {
+            return w;
+        }
+    }
+    if ([NSApp mainWindow]) return [NSApp mainWindow];
+    for (NSWindow *w in [NSApp windows]) {
+        if (w.isVisible) return w;
+    }
+    return nil;
+}
+
+- (void)ensureCreated {
+    if (!self.player) {
+        self.player = [[AVPlayer alloc] init];
+        self.player.muted = YES;
+        self.player.actionAtItemEnd = AVPlayerActionAtItemEndPause;
+        self.player.automaticallyWaitsToMinimizeStalling = YES;
+    }
+    if (!self.view) {
+        self.view = [[TiniVideoView alloc] initWithFrame:NSZeroRect];
+        self.view.hidden = YES;
+        self.view.playerLayer.player = self.player;
+    }
+}
+
+- (void)loadURL:(NSString *)urlStr userAgent:(NSString *)ua startSecs:(double)startSecs {
+    [self ensureCreated];
+    self.view.hidden = YES;
+    self.seeking = NO;
+    self.lastSeekAt = 0.0;
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) {
+        [self.player replaceCurrentItemWithPlayerItem:nil];
+        return;
+    }
+    NSDictionary *headers = ua.length > 0 ? @{@"User-Agent": ua} : @{};
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url
+                                            options:@{@"AVURLAssetHTTPHeaderFieldsKey": headers}];
+    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+    item.preferredForwardBufferDuration = 6.0;
+    [self.player replaceCurrentItemWithPlayerItem:item];
+    self.player.muted = YES;
+    if (startSecs > 0.25) {
+        CMTime to = CMTimeMakeWithSeconds(startSecs, 600);
+        [self.player seekToTime:to toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    }
+}
+
+- (void)syncVisible:(BOOL)visible x:(double)x y:(double)y w:(double)w h:(double)h
+            playing:(BOOL)playing audioSecs:(double)audioSecs speed:(double)speed {
+    if (!self.player || !self.view) return;
+    NSWindow *win = [self mainWindow];
+    if (!visible || !win || !win.isVisible || win.isMiniaturized || w <= 2.0 || h <= 2.0) {
+        if (!self.view.hidden) self.view.hidden = YES;
+        if (self.player.rate != 0.0f) self.player.rate = 0.0f;
+        return;
+    }
+
+    NSView *content = win.contentView;
+    if (!content) return;
+    if (self.view.superview != content) {
+        [self.view removeFromSuperview];
+        [content addSubview:self.view positioned:NSWindowAbove relativeTo:nil];
+    }
+
+    CGFloat ny = content.isFlipped ? (CGFloat)y : (content.bounds.size.height - (CGFloat)y - (CGFloat)h);
+    NSRect targetFrame = NSMakeRect((CGFloat)x, ny, (CGFloat)w, (CGFloat)h);
+    if (!NSEqualRects(self.view.frame, targetFrame)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.view.frame = targetFrame;
+        self.view.playerLayer.frame = self.view.bounds;
+        [CATransaction commit];
+    }
+
+    AVPlayerItem *item = self.player.currentItem;
+    if (!item || item.status != AVPlayerItemStatusReadyToPlay) {
+        if (!self.view.hidden) self.view.hidden = YES;
+        if (self.player.rate != 0.0f) self.player.rate = 0.0f;
+        return;
+    }
+
+    if (self.view.hidden) {
+        self.view.hidden = NO;
+    }
+
+    double dur = CMTimeGetSeconds(item.duration);
+    double target = audioSecs;
+    if (isfinite(dur) && dur > 0.5 && target > dur - 0.15) {
+        target = dur - 0.15;
+    }
+    double cur = CMTimeGetSeconds(self.player.currentTime);
+    double now = CACurrentMediaTime();
+    if (isfinite(cur) && fabs(cur - target) > 0.45 && !self.seeking && (now - self.lastSeekAt) > 0.75) {
+        self.seeking = YES;
+        self.lastSeekAt = now;
+        CMTime to = CMTimeMakeWithSeconds(target, 600);
+        __weak TiniVideoController *weakSelf = self;
+        [self.player seekToTime:to toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+            (void)finished;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.seeking = NO;
+            });
+        }];
+    }
+
+    float wantRate = playing ? (float)speed : 0.0f;
+    if (fabsf(self.player.rate - wantRate) > 0.02f) {
+        self.player.rate = wantRate;
+    }
+}
+
+- (void)seekTo:(double)secs {
+    if (!self.player || !self.player.currentItem) return;
+    self.seeking = YES;
+    self.lastSeekAt = CACurrentMediaTime();
+    CMTime to = CMTimeMakeWithSeconds(secs, 600);
+    __weak TiniVideoController *weakSelf = self;
+    [self.player seekToTime:to toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+        (void)finished;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.seeking = NO;
+        });
+    }];
+}
+
+- (int32_t)status {
+    if (!self.player || !self.player.currentItem) return 0;
+    switch (self.player.currentItem.status) {
+        case AVPlayerItemStatusUnknown: return 1;
+        case AVPlayerItemStatusReadyToPlay: return 2;
+        case AVPlayerItemStatusFailed: return 3;
+    }
+    return 0;
+}
+
+- (void)stop {
+    if (self.player) {
+        self.player.rate = 0.0f;
+        [self.player replaceCurrentItemWithPlayerItem:nil];
+    }
+    if (self.view) {
+        self.view.hidden = YES;
+        [self.view removeFromSuperview];
+    }
+    self.seeking = NO;
+    self.lastSeekAt = 0.0;
+}
+
+@end
+
+static TiniVideoController *g_video = nil;
+
+static TiniVideoController *video_controller(void) {
+    if (!g_video) {
+        g_video = [[TiniVideoController alloc] init];
+    }
+    return g_video;
+}
+
+void tini_macos_video_load(const char *url, const char *user_agent, double start_secs) {
+    NSString *nsUrl = url ? [NSString stringWithUTF8String:url] : @"";
+    NSString *nsUa = user_agent ? [NSString stringWithUTF8String:user_agent] : @"Mozilla/5.0";
+    void (^work)(void) = ^{
+        [video_controller() loadURL:nsUrl userAgent:nsUa startSecs:start_secs];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+void tini_macos_video_sync(int32_t visible, double x, double y, double w, double h,
+                           int32_t playing, double audio_secs, double speed) {
+    void (^work)(void) = ^{
+        [video_controller() syncVisible:(visible != 0) x:x y:y w:w h:h
+                                playing:(playing != 0) audioSecs:audio_secs speed:speed];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+void tini_macos_video_seek(double secs) {
+    void (^work)(void) = ^{
+        [video_controller() seekTo:secs];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+int32_t tini_macos_video_status(void) {
+    if (!g_video) return 0;
+    return [g_video status];
+}
+
+void tini_macos_video_stop(void) {
+    void (^work)(void) = ^{
+        if (g_video) [g_video stop];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
 }
 
