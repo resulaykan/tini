@@ -47,15 +47,15 @@ impl Strips {
     pub fn draw(&mut self, damage: &[Area], mut paint: impl FnMut(&mut Canvas<'_>, Area)) -> bool {
         let mut done = true;
         for (index, (strip, parts)) in split(self.width, self.height, damage).enumerate() {
-            if parts.is_empty() {
-                continue;
-            }
-            // Bütünüyle çizilecek şeride eskisini kopyalamak boşuna.
-            let keep = parts != [strip];
+            // Baştan sona çizilecek yere eskisini kopyalamak boşuna; köprü en büyüğünü bilsin.
+            let Some(fresh) = parts.iter().copied().max_by_key(Area::size) else { continue };
+            let changed = parts.iter().copied().fold(fresh, Area::union);
+            let edges = |area: Area| [area.x0, area.y0 - strip.y0, area.x1, area.y1 - strip.y0];
+            let (changed, fresh) = (edges(changed), edges(fresh));
             let mut stride = 0;
-            // SAFETY: `index` şerit sayısından küçük, `stride` çağrı boyunca yaşıyor.
+            // SAFETY: `index` şerit sayısından küçük, öbürleri çağrı boyunca yaşıyor.
             let start = unsafe {
-                tini_macos_strips_lock(self.bridge.as_ptr(), index, keep.into(), &mut stride)
+                tini_macos_strips_lock(self.bridge.as_ptr(), index, &changed, &fresh, &mut stride)
             };
             if start.is_null() {
                 done = false;
@@ -94,7 +94,13 @@ fn split(width: i32, height: i32, damage: &[Area]) -> impl Iterator<Item = (Area
 unsafe extern "C" {
     fn tini_macos_strips_new(view: *mut c_void) -> *mut c_void;
     fn tini_macos_strips_resize(strips: *mut c_void, width: u32, height: u32, strip: u32, scale: f64);
-    fn tini_macos_strips_lock(strips: *mut c_void, index: usize, keep: i32, stride: *mut usize) -> *mut u32;
+    fn tini_macos_strips_lock(
+        strips: *mut c_void,
+        index: usize,
+        changed: *const [i32; 4],
+        fresh: *const [i32; 4],
+        stride: *mut usize,
+    ) -> *mut u32;
     fn tini_macos_strips_present(strips: *mut c_void);
     fn tini_macos_strips_free(strips: *mut c_void);
 }

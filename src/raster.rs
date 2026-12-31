@@ -45,7 +45,12 @@ impl Area {
         }
     }
 
-    fn union(self, other: Self) -> Self {
+    #[cfg(target_os = "macos")]
+    pub fn size(&self) -> i32 {
+        (self.x1 - self.x0) * (self.y1 - self.y0)
+    }
+
+    pub fn union(self, other: Self) -> Self {
         if self.is_empty() {
             return other;
         }

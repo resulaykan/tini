@@ -662,16 +662,31 @@ void tini_macos_video_stop(void) {
 
 // Pencereye çizim; kullanan taraf `src/strips.rs`. Her şerit bir CALayer, içeriği bir IOSurface:
 // macOS onu kopyalamadan gösteriyor. Ekrandaki şeridin üstüne çizilmez, yedeğe çizilip değiştirilir.
+@interface TiniSheet : NSObject {
+@public
+    IOSurface *surface;
+    NSNumber *strip; // içindeki resmin ait olduğu şerit
+    CGRect late;     // o resimde, ekrandakine göre eski kalan yer
+    double retired;  // ekrandan çekildiği an
+}
+@end
+
+@implementation TiniSheet
+@end
+
+static CGRect tini_rect(const int32_t edges[4]) {
+    return CGRectMake(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
+}
+
 @interface TiniStrips : NSObject
 @end
 
 @implementation TiniStrips {
     CALayer *_box;
     NSMutableArray<CALayer *> *_layers;
-    NSMutableDictionary<NSNumber *, IOSurface *> *_shown;
-    NSMutableDictionary<NSNumber *, IOSurface *> *_drawn; // çizildi, henüz gösterilmedi
-    NSMutableArray<IOSurface *> *_spare;                  // en eskisi başta
-    NSMutableArray<NSNumber *> *_retired;                 // yedeklerin ekrandan çekildiği an
+    NSMutableDictionary<NSNumber *, TiniSheet *> *_shown;
+    NSMutableDictionary<NSNumber *, TiniSheet *> *_drawn; // çizildi, henüz gösterilmedi
+    NSMutableArray<TiniSheet *> *_spare;                  // en eskisi başta
     uint32_t _width, _height, _strip;
     double _scale;
     BOOL _moved, _trimming;
@@ -694,15 +709,12 @@ void tini_macos_video_stop(void) {
     _shown = [NSMutableDictionary dictionary];
     _drawn = [NSMutableDictionary dictionary];
     _spare = [NSMutableArray array];
-    _retired = [NSMutableArray array];
     return self;
 }
 
 - (void)resizeTo:(uint32_t)width height:(uint32_t)height strip:(uint32_t)strip scale:(double)scale {
-    if (width != _width || strip != _strip) {
-        [_spare removeAllObjects];
-        [_retired removeAllObjects];
-    }
+    if (width != _width || strip != _strip) [_spare removeAllObjects];
+    for (TiniSheet *sheet in _spare) sheet->strip = nil;
     _width = width;
     _height = height;
     _strip = strip;
@@ -711,13 +723,18 @@ void tini_macos_video_stop(void) {
     _moved = YES; // katmanlar yeni içerikle birlikte değişsin, arada boş görünmesin
 }
 
-- (IOSurface *)blank {
-    for (NSUInteger i = 0; i < _spare.count; i++) {
-        IOSurface *spare = _spare[i];
-        if (spare.isInUse) continue; // ekran hâlâ gösteriyor
-        [_spare removeObjectAtIndex:i];
-        [_retired removeObjectAtIndex:i];
-        return spare;
+// Çizilecek boş yer; varsa aynı şeridin bir önceki resmi, ona eklenecek şey daha az.
+- (TiniSheet *)blankFor:(NSNumber *)index {
+    TiniSheet *found = nil;
+    for (TiniSheet *sheet in _spare) {
+        if (sheet->surface.isInUse) continue; // ekran hâlâ gösteriyor
+        BOOL same = [sheet->strip isEqual:index];
+        if (same || !found) found = sheet;
+        if (same) break;
+    }
+    if (found) {
+        [_spare removeObjectIdenticalTo:found];
+        return found;
     }
     IOSurface *surface = [[IOSurface alloc] initWithProperties:@{
         IOSurfacePropertyKeyWidth : @(_width),
@@ -731,35 +748,55 @@ void tini_macos_video_stop(void) {
     if (surface && named) IOSurfaceSetValue((__bridge IOSurfaceRef)surface, kIOSurfaceColorSpace, named);
     if (named) CFRelease(named);
     CGColorSpaceRelease(colors);
-    return surface;
+    if (!surface) return nil;
+    found = [TiniSheet new];
+    found->surface = surface;
+    return found;
 }
 
-- (uint32_t *)lock:(size_t)index keep:(BOOL)keep stride:(size_t *)stride {
-    IOSurface *surface = [self blank];
-    if (!surface || [surface lockWithOptions:0 seed:NULL] != KERN_SUCCESS) return NULL;
-    IOSurface *shown = _shown[@(index)];
-    if (keep && shown && [shown lockWithOptions:kIOSurfaceLockReadOnly seed:NULL] == KERN_SUCCESS) {
-        memcpy(surface.baseAddress, shown.baseAddress, (size_t)surface.bytesPerRow * _strip);
-        [shown unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
+// `changed`: şeritte yeniden çizilecek yerlerin tamamını saran, `fresh`: içi baştan sona çizilecek
+// dikdörtgen.
+- (uint32_t *)lock:(size_t)at changed:(CGRect)changed fresh:(CGRect)fresh stride:(size_t *)stride {
+    NSNumber *index = @(at);
+    TiniSheet *sheet = [self blankFor:index], *shown = _shown[index];
+    if (!sheet || [sheet->surface lockWithOptions:0 seed:NULL] != KERN_SUCCESS) return NULL;
+    size_t row = (size_t)sheet->surface.bytesPerRow;
+    CGRect whole = CGRectMake(0, 0, _width, MIN(_strip, _height - at * _strip));
+    CGRect late = [sheet->strip isEqual:index] ? CGRectIntersection(sheet->late, whole) : whole;
+    if (shown && !CGRectIsEmpty(late) && !CGRectContainsRect(fresh, late)
+        && [shown->surface lockWithOptions:kIOSurfaceLockReadOnly seed:NULL] == KERN_SUCCESS) {
+        size_t left = (size_t)CGRectGetMinX(late) * 4, bytes = (size_t)CGRectGetWidth(late) * 4;
+        for (size_t y = (size_t)CGRectGetMinY(late); y < (size_t)CGRectGetMaxY(late); y++) {
+            memcpy((char *)sheet->surface.baseAddress + y * row + left,
+                   (const char *)shown->surface.baseAddress + y * row + left, bytes);
+        }
+        [shown->surface unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
     }
-    _drawn[@(index)] = surface;
-    *stride = (size_t)surface.bytesPerRow / 4;
-    return surface.baseAddress;
+    sheet->strip = index;
+    sheet->late = changed; // gösterilene kadar: bu karede değişen yer
+    _drawn[index] = sheet;
+    *stride = row / 4;
+    return sheet->surface.baseAddress;
 }
 
 - (void)present {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (_moved) [self layOut];
-    NSNumber *now = @(CACurrentMediaTime());
+    double now = CACurrentMediaTime();
     for (NSNumber *index in _drawn) {
-        IOSurface *surface = _drawn[index], *old = _shown[index];
-        [surface unlockWithOptions:0 seed:NULL];
-        _layers[index.unsignedIntegerValue].contents = surface;
-        _shown[index] = surface;
+        TiniSheet *sheet = _drawn[index], *old = _shown[index];
+        [sheet->surface unlockWithOptions:0 seed:NULL];
+        _layers[index.unsignedIntegerValue].contents = sheet->surface;
+        _shown[index] = sheet;
         if (old) {
+            old->retired = now;
+            old->late = CGRectNull;
             [_spare addObject:old];
-            [_retired addObject:now];
+        }
+        // Yedekteki eski resimlerde bu karede değişen yer eksik kaldı.
+        for (TiniSheet *spare in _spare) {
+            if ([spare->strip isEqual:index]) spare->late = CGRectUnion(spare->late, sheet->late);
         }
     }
     [_drawn removeAllObjects];
@@ -805,10 +842,7 @@ void tini_macos_video_stop(void) {
 - (void)trim {
     _trimming = NO;
     double limit = CACurrentMediaTime() - 1;
-    while (_retired.count && _retired[0].doubleValue < limit) {
-        [_spare removeObjectAtIndex:0];
-        [_retired removeObjectAtIndex:0];
-    }
+    while (_spare.count && _spare[0]->retired < limit) [_spare removeObjectAtIndex:0];
     [self trimLater];
 }
 
@@ -816,9 +850,9 @@ void tini_macos_video_stop(void) {
     [_box removeFromSuperlayer];
     // Ekran sunucusu gizli pencerenin son görüntüsünü bırakmıyor, o da bize yazılıyor. Pencere
     // ekrandan gerçekten çekilsin diye biraz bekleyip içini boşaltıyoruz.
-    NSArray<IOSurface *> *left = _shown.allValues;
+    NSArray<TiniSheet *> *left = _shown.allValues;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
-        for (IOSurface *surface in left) [surface setPurgeable:kIOSurfacePurgeableEmpty oldState:NULL];
+        for (TiniSheet *sheet in left) [sheet->surface setPurgeable:kIOSurfacePurgeableEmpty oldState:NULL];
     });
 }
 
@@ -836,9 +870,13 @@ void tini_macos_strips_resize(void *strips, uint32_t width, uint32_t height, uin
     }
 }
 
-uint32_t *tini_macos_strips_lock(void *strips, size_t index, int32_t keep, size_t *stride) {
+uint32_t *tini_macos_strips_lock(void *strips, size_t index, const int32_t changed[4],
+                                 const int32_t fresh[4], size_t *stride) {
     @autoreleasepool {
-        return [(__bridge TiniStrips *)strips lock:index keep:keep stride:stride];
+        return [(__bridge TiniStrips *)strips lock:index
+                                           changed:tini_rect(changed)
+                                             fresh:tini_rect(fresh)
+                                            stride:stride];
     }
 }
 

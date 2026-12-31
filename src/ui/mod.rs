@@ -83,6 +83,8 @@ pub struct Look {
     follow: lyrics::Follow,
     /// Ses görselleştiricinin çubukları.
     spectrum: crate::spectrum::Spectrum,
+    /// Görselleştirici çubuklarının yuvarlak uçları.
+    bar_ends: Option<egui::TextureHandle>,
     dropdown: search::Dropdown,
 }
 

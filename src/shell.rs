@@ -158,6 +158,8 @@ struct Open {
     visible: bool,
     /// Kapatıldı ama uygulama saatin yanındaki simgede çalışmaya devam ediyor.
     hidden: bool,
+    /// Başka pencereler bütünüyle örtüyor ya da ekran kilitli. Şimdilik yalnızca macOS söylüyor.
+    covered: bool,
     /// İlk gösterilişinde ekranı kaplasın.
     maximize: bool,
 }
@@ -165,6 +167,11 @@ struct Open {
 impl Open {
     fn is_away(&self) -> bool {
         self.hidden || self.window.is_minimized() == Some(true)
+    }
+
+    /// Çizilse de kimse görmeyecek mi? Klavye ondaysa örtülü olsa da çiziliyor.
+    fn is_unseen(&self) -> bool {
+        self.is_away() || (self.covered && self.visible && !self.window.has_focus())
     }
 }
 
@@ -281,7 +288,7 @@ impl<S: Screen> Shell<S> {
             Some(1024), // harf atlasının genişliği; küçük olunca bellekte az yer tutuyor
         );
         let maximize = self.placement.maximized;
-        Ok(Open { output: None, input, window, size: (0, 0), visible: false, hidden: false, maximize })
+        Ok(Open { output: None, input, window, size: (0, 0), visible: false, hidden: false, covered: false, maximize })
     }
 
     /// Ayara göre işlemci ya da ekran kartı çizicisini hazırlar; zaten doğruysa dokunmaz.
@@ -404,7 +411,7 @@ impl<S: Screen> Shell<S> {
     }
 
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
-        let away = self.open.as_ref().is_some_and(Open::is_away);
+        let away = self.open.as_ref().is_some_and(Open::is_unseen);
         if let Some(open) = self.open.as_mut().filter(|open| !away && open.maximize) {
             open.maximize = false;
             open.window.set_maximized(true);
@@ -677,6 +684,10 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
             WindowEvent::Moved(_) => self.placement_dirty = true,
+            WindowEvent::Occluded(covered) => {
+                open.covered = covered;
+                self.schedule(Duration::ZERO);
+            }
             // Kenardan çekerken içerik pencereyle birlikte büyüsün.
             WindowEvent::Resized(_) => {
                 self.placement_dirty = true;
@@ -710,7 +721,7 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
                 self.next_frame = None;
                 match &self.open {
                     // Görünmeyen pencereye RedrawRequested gelmez, onu kendimiz çağırıyoruz.
-                    Some(open) if !open.is_away() && open.visible => {
+                    Some(open) if !open.is_unseen() && open.visible => {
                         self.expected_redraw = true;
                         open.window.request_redraw();
                     }
