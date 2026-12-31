@@ -14,6 +14,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::install;
+
 /// Bununla açılırsa pencere gösterilmez, saatin yanında beklenir.
 pub const QUIET: &str = "--sessiz";
 
@@ -39,12 +41,12 @@ pub fn set(on: bool) -> Result<(), String> {
     done.map_err(|e| e.to_string())
 }
 
-/// Program başka klasöre taşındıysa satırı yeni yerine çevirir. Eskisi hâlâ yerindeyse
-/// dokunmaz: belki de kullanıcı yalnızca başka bir kopyayı deniyor.
+/// Program başka klasöre taşındıysa satırı yeni yerine çevirir. Eskisi hâlâ yerindeyse yalnızca
+/// kurulu kopya sahiplenir: belki de kullanıcı başka bir kopyayı deniyor.
 pub fn follow_program() {
     let Some(old) = command() else { return };
     let gone = program(&old).is_some_and(|path| !path.exists());
-    if gone && let Ok(new) = own_command() {
+    if (gone || install::is_installed()) && let Ok(new) = own_command() {
         let _ = write(&new);
     }
 }

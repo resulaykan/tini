@@ -99,6 +99,7 @@ pub enum Panel {
     Program,
     Performance,
     Account,
+    About,
 }
 
 /// Üstte açılan pencere.
@@ -196,6 +197,8 @@ pub enum Action {
     /// Tını'nın yeni sürümü: hazırsa yeniden başlat, değilse ara.
     Renew,
     HideRenewal,
+    /// Tarayıcıda aç.
+    Browse(&'static str),
     /// Sözlerin Türkçesini göster ya da gizle.
     Translate,
     /// Sabah bununla uyandır.
@@ -809,7 +812,8 @@ impl App {
             Action::Update => self.update(),
             Action::HideRepair => self.mending.notice = false,
             Action::Renew => self.renew(),
-            Action::HideRenewal => self.renewing.notice = false,
+            Action::HideRenewal => (self.renewing.notice, self.renewing.installed) = (false, false),
+            Action::Browse(address) => crate::shell::browse(address),
             Action::Translate => self.toggle_translation(),
             Action::WakeWith(wake) => self.wake_with(wake),
             Action::AnswerAlarm { snooze } => self.answer_alarm(snooze),

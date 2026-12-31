@@ -30,6 +30,8 @@ pub(crate) struct Renewing {
     pub(crate) state: Renewal,
     /// "Yeniden başlat" önerisi ekranda dursun.
     pub(crate) notice: bool,
+    /// İndirilen dosya kendini yeni kurdu, haberi ekranda dursun.
+    pub(crate) installed: bool,
 }
 
 /// Uygulama açık kaldıkça arada bir yeni sürüme bakılmasını ister.
@@ -48,6 +50,10 @@ pub(super) fn keep_looking(outbox: Outbox) {
 }
 
 impl App {
+    pub fn welcome(&mut self, installed: bool) {
+        self.renewing.installed = installed;
+    }
+
     /// `asked`: kullanıcı düğmeye bastı; o zaman olmazsa sebebi yazılır.
     pub(super) fn look_for_version(&mut self, asked: bool) {
         if matches!(self.renewing.state, Renewal::Looking | Renewal::Working(_) | Renewal::Ready(_)) {

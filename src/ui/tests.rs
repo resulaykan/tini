@@ -511,11 +511,16 @@ fn resim_ayarlar() {
         stage.app.settings.discord = true;
         stage.app.discord_status = crate::discord::Status::Closed;
         stage.shot("uygulama-discord");
-        stage.app.renewing.state = crate::app::Renewal::Ready("0.3.0".into());
+        go(&mut stage, Action::Dialog(Some(Panel::About)));
+        stage.shot("hakkinda");
+        stage.app.renewing.state = crate::app::Renewal::Ready("9.0.0".into());
         stage.app.renewing.notice = true;
-        stage.shot("uygulama-yeni");
+        stage.shot("hakkinda-yeni");
         go(&mut stage, Action::Dialog(None));
         stage.shot("yeni-surum");
+        go(&mut stage, Action::HideRenewal);
+        stage.app.welcome(true);
+        stage.shot("kuruldu");
     }
 }
 

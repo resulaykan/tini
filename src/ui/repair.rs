@@ -6,7 +6,7 @@ use super::region;
 use super::widgets::*;
 use crate::app::{Account, Action, App, Renewal, Repair};
 use crate::theme::colors;
-use crate::{fonts, icons, update};
+use crate::{fonts, icons};
 
 /// Bildirimin genişliği; dar pencerede daralır.
 const WIDTH: f32 = 620.0;
@@ -51,9 +51,8 @@ impl App {
         row(ui, "Şarkı bulucu", &text, button.map(|name| (name, Action::Update)), actions);
     }
 
-    /// Tını'nın kendi sürümü.
+    /// Tını'nın yenisi var mı, kuruldu mu?
     pub(super) fn renewal_row(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let now = update::VERSION;
         let (text, button) = match &self.renewing.state {
             Renewal::Idle => ("Yeni sürüm çıkınca kendiliğinden iner ve kurulur.".into(), Some("Şimdi bak")),
             Renewal::Looking => ("Yeni sürüm var mı diye bakılıyor…".into(), None),
@@ -62,7 +61,7 @@ impl App {
             Renewal::Ready(new) => (format!("{new} kuruldu, Tını yeniden başlayınca açılacak."), Some("Yeniden başlat")),
             Renewal::Failed(e) => (e.clone(), Some("Yeniden dene")),
         };
-        row(ui, &format!("Tını {now}"), &text, button.map(|name| (name, Action::Renew)), actions);
+        row(ui, "Güncelleme", &text, button.map(|name| (name, Action::Renew)), actions);
     }
 
     /// Şarkılar açılmaz ya da yavaşlarsa, yoksa Tını'nın yenisi kurulunca beliren bildirim.
@@ -86,6 +85,9 @@ impl App {
             let about = "Yeniden başlayınca açılır; sıran ve şarkının yeri kalır.";
             let button = Some(("Yeniden başlat", Action::Renew));
             notice(ui, area, &title, about, button, 0.0, Action::HideRenewal, actions);
+        } else if self.renewing.installed {
+            let about = "Masaüstüne kısayolu kondu, indirdiğin dosyayı silebilirsin.";
+            notice(ui, area, "Tını kuruldu", about, None, 0.0, Action::HideRenewal, actions);
         }
     }
 }

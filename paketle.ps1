@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $ev = $env:USERPROFILE
 $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$ev=~"
 $env:CFLAGS_x86_64_pc_windows_msvc = "/d1trimfile:$ev\"
+$env:TINI_PAKET = '1' # yalnızca bu dosya kendini kuruyor (src\install.rs)
 $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$PSScriptRoot\target\paket" }

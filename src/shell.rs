@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Context, Pos2, Ui, ViewportCommand, ViewportId, ViewportInfo, ViewportState};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, w};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::WindowEvent;
@@ -483,6 +486,13 @@ fn crosses(state: &ViewportState, to: Option<Pos2>) -> bool {
         inside != area.contains(from)
             || !inside && widget.sense.interactive() && area.expand(REACH).contains(to)
     })
+}
+
+/// Adresi kullanıcının tarayıcısında açar.
+pub fn browse(address: &str) {
+    let address = HSTRING::from(address);
+    // SAFETY: bütün yazılar çağrı bitene kadar yaşıyor. Açılamazsa yapacak bir şey yok.
+    unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
 }
 
 fn native_window(window: &Window) -> Result<HWND, String> {

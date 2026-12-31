@@ -13,8 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use egui::{TextureHandle, TextureOptions};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -50,6 +55,8 @@ const WAKE: u32 = WM_APP + 2;
 
 /// Menüdeki kapak indi.
 const COVER: u32 = WM_APP + 3;
+/// Yerine yeni sürüm geçecek, kapan.
+const QUIT: u32 = WM_APP + 4;
 
 #[derive(Clone, Debug, Hash, PartialEq)]
 pub struct Song {
@@ -173,6 +180,28 @@ pub fn wake_running() -> bool {
         // Öne geçme hakkı şu an bizde (kullanıcı bizi az önce açtı); ötekine devrediyoruz.
         let _ = AllowSetForegroundWindow(process);
         PostMessageW(Some(window), WAKE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+/// Açık kopyayı kapatır; yerine yenisi geçecek. 0.3.0'dan eskileri ricayı anlamıyor, onlar
+/// sonlandırılıyor (sıra ve kalınan yer birkaç saniyede bir zaten yazılıyor).
+pub fn close_running() {
+    // SAFETY: süreç tutamacı aşağıda kapatılıyor; pencere arada kapanırsa çağrılar yalnızca
+    // hata döner.
+    unsafe {
+        let Ok(window) = FindWindowW(CLASS, &name()) else { return };
+        let mut id = 0;
+        GetWindowThreadProcessId(window, Some(&mut id));
+        let Ok(process) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, id) else { return };
+        let _ = PostMessageW(Some(window), QUIT, WPARAM(0), LPARAM(0));
+        if WaitForSingleObject(process, 3000) != WAIT_OBJECT_0 {
+            // Simgesi saatin yanında hayalet gibi kalmasın.
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            WaitForSingleObject(process, 500);
+            let _ = TerminateProcess(process, 0);
+            WaitForSingleObject(process, 2000);
+        }
+        let _ = CloseHandle(process);
     }
 }
 
@@ -337,7 +366,7 @@ impl Menu {
 }
 
 fn icon(size: u32) -> Result<HICON> {
-    let mut pixels = crate::icon_pixels(size);
+    let mut pixels = crate::mark::icon_pixels(size);
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2); // Windows mavi, yeşil, kırmızı sırasını istiyor
     }
@@ -368,6 +397,7 @@ extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> 
             _ => {}
         },
         WAKE => (state.on_press)(Press::Open),
+        QUIT => (state.on_press)(Press::Quit),
         REFRESH => {
             refresh(window);
             state.changed.set(true);

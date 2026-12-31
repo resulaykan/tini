@@ -23,6 +23,8 @@ pub const RESTARTED: &str = "--yeniden";
 const LATEST: &str = "https://api.github.com/repos/resulaykan/tini-indir/releases/latest";
 const HOME: &str = "https://github.com/resulaykan/tini-indir/releases/download/";
 const PACKAGE: &str = "Tini.exe";
+/// Her sürümde neyin değiştiği.
+pub const CHANGES: &str = "https://github.com/resulaykan/tini-indir/releases";
 
 /// Bundan yeni bir sürüm varsa onu döner.
 pub fn look(agent: &ureq::Agent) -> Result<Option<Release>, String> {
@@ -57,12 +59,14 @@ pub fn install(
     outcome
 }
 
-fn version_of(exe: &Path) -> Option<String> {
+/// Çalıştırıp sürümünü sorar.
+pub fn version_of(exe: &Path) -> Option<String> {
     let output = repair::quiet(Command::new(exe).arg(TELL_VERSION)).output().ok()?;
     Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
-fn swap(new: &Path, exe: &Path) -> std::io::Result<()> {
+/// `exe` açık bile olsa yerine `new` geçer; eskisi bir sonraki açılışta silinir.
+pub fn swap(new: &Path, exe: &Path) -> std::io::Result<()> {
     let old = beside(exe, ".eski");
     let _ = fs::remove_file(&old);
     repair::rename(exe, &old)?;
@@ -71,7 +75,7 @@ fn swap(new: &Path, exe: &Path) -> std::io::Result<()> {
     })
 }
 
-fn beside(exe: &Path, end: &str) -> PathBuf {
+pub fn beside(exe: &Path, end: &str) -> PathBuf {
     let mut name = OsString::from(exe);
     name.push(end);
     name.into()

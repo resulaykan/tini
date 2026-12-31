@@ -47,7 +47,9 @@ düğmesi gösterir. Kendin bakmak için: Ayarlar > Uygulama > Şarkı bulucu.
 Hazır dosya: <https://github.com/resulaykan/tini-indir/releases/latest/download/Tini.exe>
 
 `powershell -ExecutionPolicy Bypass -File paketle.ps1` komutu `paket\Tini.exe` dosyasını üretir. O tek
-dosya yeter; kurulum yok, Visual C++ dosyaları içinde. Hesabın, ayarların ve dinleme geçmişin exe'de
+dosya yeter, Visual C++ dosyaları içinde. İlk açılışta kendini `%LOCALAPPDATA%\Programs\Tini`
+klasörüne kurar, masaüstüne kısayol koyar ve oradan devam eder; yönetici izni istemez. Orada eski bir
+sürüm varsa üstüne yazar, açıksa kapatır. `cargo run` ile açılan kopya kendini kurmaz. Hesabın, ayarların ve dinleme geçmişin exe'de
 değil `%LOCALAPPDATA%\Tini` klasöründe durduğu için onlar gitmez.
 
 - Girişsiz dinleyen hiçbir şey indirmez, ilk şarkı hemen başlar. Google ile giriş yapılınca yt-dlp
@@ -57,8 +59,8 @@ değil `%LOCALAPPDATA%\Tini` klasöründe durduğu için onlar gitmez.
 - Dosya imzalı olmadığı için Windows ilk seferde "Kişisel bilgisayarınızı korudu" diyebilir: Ek bilgi >
   Yine de çalıştır.
 - Google girişi WebView2 istiyor; Windows 11'de hep, güncel Windows 10'da çoğunlukla kuruludur.
-- Kaldırmak için exe'yi ve `%LOCALAPPDATA%\Tini` klasörünü silmek yeter ("Windows açılınca başla"
-  açıksa önce kapatılmalı).
+- Kaldırmak için Tını'dan çıkıp `%LOCALAPPDATA%\Programs\Tini` ve `%LOCALAPPDATA%\Tini`
+  klasörleriyle masaüstündeki kısayolu silmek yeter ("Windows açılınca başla" açıksa önce kapatılmalı).
 
 ### Yeni sürüm yayımlamak
 
@@ -69,7 +71,7 @@ herkese açık `tini-indir` deposuna koyar; kod bu gizli depoda kalır.
 Açık olan her Tını, başladıktan 20 saniye sonra ve 6 saatte bir oraya bakar. Yenisi varsa exe'nin
 yanına indirir, GitHub'ın yazdığı SHA-256 özetiyle karşılaştırır, çalıştığını dener ve eskisinin
 yerine koyar. Müzik kesilmez; üstte "Yeniden başlat" düğmesi çıkar, basılmazsa bir sonraki açılışta
-yenisi başlar. Kendin bakmak için: Ayarlar > Uygulama, en alttaki satır.
+yenisi başlar. Kendin bakmak için: Ayarlar > Hakkında. Kullandığın sürüm de orada yazıyor.
 
 ### Anında çalma için: yt-dlp klasörü
 
@@ -218,6 +220,8 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `solver.rs` | YouTube'un karıştırdığı adresi çözen küçük Node programı | Süreçlerle konuşma, `static` + `Mutex` |
 | `repair.rs` | yt-dlp ile Node'u kurma, yt-dlp'yi güncelleme | Özet doğrulama, yarıda kalsa da bozulmayan kurulum |
 | `update.rs` | Tını'nın yeni sürümünü kurma | Çalışan bir exe'yi değiştirme |
+| `install.rs` | İndirilen dosyanın kendini kurması, masaüstü kısayolu | COM arayüzleri |
+| `mark.rs`, `build.rs` | Tını'nın simgesi, exe'nin içine de girer | Derleme betiği, ikili dosya biçimi |
 | `login.rs` | Giriş penceresi, oturumu yenileme | Ayrı süreç, `Arc` + `Mutex` ile paylaşma |
 | `media.rs` | Klavyenin medya tuşları | WinRT, geri çağırma (callback) |
 | `tray.rs` | Saatin yanındaki simge, uygulamanın tek kopya çalışması | Win32 penceresi, `thread_local` |

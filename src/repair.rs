@@ -186,12 +186,16 @@ impl Release {
     }
 
     pub fn is_newer_than(&self, version: Option<&str>) -> bool {
-        version.is_none_or(|version| numbers(&self.version) > numbers(version))
+        version.is_none_or(|version| is_newer(&self.version, version))
     }
 
     pub fn megabytes(&self) -> u64 {
         self.size.div_ceil(1 << 20)
     }
+}
+
+pub fn is_newer(version: &str, than: &str) -> bool {
+    numbers(version) > numbers(than)
 }
 
 /// "2026.12.12" -> [2026, 12, 12]

@@ -8,7 +8,7 @@ use egui::{
 use super::dialogs::{text_field, window};
 use super::player::nominal;
 use super::widgets::*;
-use super::{avatar, premium_badge};
+use super::{avatar, logo, premium_badge};
 use crate::app::{Account, Action, App, Panel};
 use crate::equalizer::{BANDS, LIMIT, PRESETS, response};
 use crate::player::Speaker;
@@ -17,7 +17,7 @@ use crate::settings::{LONGEST_FADE, Settings, Theme};
 use crate::shell::Graphics;
 use crate::tempo::{PITCH, SPEEDS};
 use crate::theme::{ACCENTS, colors};
-use crate::{discord, fonts, translate};
+use crate::{discord, fonts, translate, update};
 
 /// "Her şey yolunda" ışığı.
 const GOOD: Color32 = Color32::from_rgb(0x2E, 0xC4, 0x71);
@@ -26,7 +26,7 @@ const GOOD: Color32 = Color32::from_rgb(0x2E, 0xC4, 0x71);
 const TEMPOS: [(&str, f32, bool); 3] =
     [("Slowed", 0.85, true), ("Normal", 1.0, false), ("Nightcore", 1.25, true)];
 
-const PANELS: [(Panel, &str, Icon); 8] = [
+const PANELS: [(Panel, &str, Icon); 9] = [
     (Panel::Look, "Görünüm", icons::PALETTE),
     (Panel::Playback, "Oynatma", icons::MUSIC),
     (Panel::Sound, "Ses", icons::EQUALIZER),
@@ -35,6 +35,7 @@ const PANELS: [(Panel, &str, Icon); 8] = [
     (Panel::Program, "Uygulama", icons::PROGRAM),
     (Panel::Performance, "Performans", icons::SPEED),
     (Panel::Account, "Hesap", icons::PERSON),
+    (Panel::About, "Hakkında", icons::INFO),
 ];
 
 impl App {
@@ -69,6 +70,7 @@ impl App {
                                 Panel::Program => self.program_panel(ui, actions),
                                 Panel::Performance => self.performance_panel(ui, actions),
                                 Panel::Account => self.account_panel(ui, actions),
+                                Panel::About => self.about_panel(ui, actions),
                             }
                             ui.add_space(18.0);
                         });
@@ -316,8 +318,6 @@ impl App {
         }
         ui.add_space(8.0);
         self.repair_row(ui, actions);
-        ui.add_space(16.0);
-        self.renewal_row(ui, actions);
     }
 
     fn performance_panel(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -387,6 +387,33 @@ impl App {
         let row = label(ui, "Oturum", about);
         if outlined(ui, row.right_center(), Align2::RIGHT_CENTER, "Çıkış yap").0 {
             actions.push(Action::SignOut);
+        }
+    }
+
+    fn about_panel(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let c = colors();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
+        let mark = Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(64.0, 64.0));
+        logo(ui, mark.center(), 32.0);
+        let left = mark.right() + 18.0;
+        let name = line(ui, "Tını", fonts::bold(20.0), c.text, rect.right() - left);
+        ui.painter().galley(pos2(left, mark.top() + 7.0), name, c.text);
+        let version = format!("Sürüm {}", update::VERSION);
+        let version = line(ui, &version, fonts::regular(14.0), c.muted, rect.right() - left);
+        ui.painter().galley(pos2(left, mark.top() + 36.0), version, c.muted);
+
+        ui.add_space(4.0);
+        note(
+            ui,
+            "Windows için küçük bir YouTube Music istemcisi. Rust ile, tarayıcısız yazıldı. Kişisel \
+             bir proje; YouTube ya da Google ile bağlantısı yok.",
+        );
+        ui.add_space(18.0);
+        self.renewal_row(ui, actions);
+        ui.add_space(8.0);
+        let row = label(ui, "Yenilikler", "Hangi sürümde neyin değiştiği, tarayıcında açılır.");
+        if outlined(ui, row.right_center(), Align2::RIGHT_CENTER, "Göster").0 {
+            actions.push(Action::Browse(update::CHANGES));
         }
     }
 }
@@ -502,9 +529,11 @@ fn equalizer_bands(ui: &mut Ui, now: &Settings, actions: &mut Vec<Action>) {
 fn panel_list(ui: &Ui, area: Rect, now: Panel) -> Option<Panel> {
     let c = colors();
     let mut clicked = None;
+    // Pencere kısaysa hepsi sığsın diye sıklaşıyorlar.
+    let step = f32::min(46.0, (area.height() - 24.0) / PANELS.len() as f32).floor();
     for (i, (panel, name, icon)) in PANELS.into_iter().enumerate() {
-        let min = area.min + vec2(12.0, 14.0 + i as f32 * 46.0);
-        let rect = Rect::from_min_size(min, vec2(area.width() - 24.0, 42.0));
+        let min = area.min + vec2(12.0, 14.0 + i as f32 * step);
+        let rect = Rect::from_min_size(min, vec2(area.width() - 24.0, step - 4.0));
         let item = ui.interact(rect, ui.scope_id().with(name), Sense::click());
         hover_ground(ui, rect, &item, panel == now, 8);
         let color = if panel == now { c.text } else { c.muted };
