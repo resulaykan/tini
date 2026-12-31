@@ -11,7 +11,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 memmap2 = "0.9.12"
 serde_json = "1"
 sha1 = "0.11.0"
-softbuffer = { version = "0.4", default-features = false }
 symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4"] }
 ureq = { version = "3", features = ["json"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
@@ -45,6 +44,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+softbuffer = { version = "0.4", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

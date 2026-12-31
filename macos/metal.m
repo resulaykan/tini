@@ -203,6 +203,9 @@ void *tini_macos_metal_new(void *ns_view_ptr, char *name_buf, size_t name_cap, c
         id<MTLSamplerState> sharpSampler = [device newSamplerStateWithDescriptor:sdSharp];
 
         view.wantsLayer = YES;
+        // Görünümün kendi resmine ihtiyacımız yok; yoksa macOS pencere boyunda boş bir tane daha tutuyor.
+        view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        view.layer.contents = nil;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
