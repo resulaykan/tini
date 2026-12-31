@@ -133,6 +133,14 @@ void tini_macos_media_shutdown(void) {
     if (self.callback) self.callback(0, self.userData);
 }
 
+// Dock simgesine tıklandı ya da uygulama açıkken yeniden açıldı. winit bunu dinlemiyor;
+// pencere kapatılıp saklanmışsa başka türlü geri gelmiyor.
+- (void)onReopen:(NSAppleEventDescriptor *)event withReply:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    (void)reply;
+    [self onOpen:nil];
+}
+
 - (void)onToggle:(id)sender {
     (void)sender;
     if (self.callback) self.callback(1, self.userData);
@@ -235,6 +243,10 @@ void tini_macos_tray_init(int32_t shown, const uint8_t *rgba, uint32_t size, Tin
         }
         g_tray.callback = cb;
         g_tray.userData = user_data;
+        [[NSAppleEventManager sharedAppleEventManager] setEventHandler:g_tray
+                                                           andSelector:@selector(onReopen:withReply:)
+                                                         forEventClass:kCoreEventClass
+                                                            andEventID:kAEReopenApplication];
         if (copy) {
             g_tray.iconImage = make_icon_image((const uint8_t *)copy.bytes, size);
         }
@@ -273,6 +285,8 @@ void tini_macos_tray_update(const char *label, int32_t is_playing, int32_t has_s
 void tini_macos_tray_shutdown(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_tray) {
+            [[NSAppleEventManager sharedAppleEventManager] removeEventHandlerForEventClass:kCoreEventClass
+                                                                                andEventID:kAEReopenApplication];
             [g_tray removeStatusItem];
             g_tray.callback = NULL;
             g_tray.userData = NULL;
