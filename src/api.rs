@@ -190,7 +190,7 @@ pub enum Suggestion {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Profile {
     pub name: String,
-    /// "@resul" gibi; kanalı olmayan hesapta boş.
+    /// "@kullanici" gibi; kanalı olmayan hesapta boş.
     pub handle: String,
     pub photo: Option<String>,
 }
