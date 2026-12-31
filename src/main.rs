@@ -27,6 +27,8 @@ mod mark;
 mod media;
 mod memory;
 mod mixes;
+#[cfg(target_os = "macos")]
+mod pages;
 mod parse;
 mod player;
 mod raster;
@@ -39,6 +41,8 @@ mod solver;
 mod spectrum;
 mod stats;
 mod stream;
+#[cfg(target_os = "macos")]
+mod strips;
 mod tempo;
 mod theme;
 mod translate;
@@ -50,6 +54,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use winit::window::Icon;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static MEMORY: pages::Pages = pages::Pages;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();

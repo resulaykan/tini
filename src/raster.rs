@@ -18,6 +18,8 @@ use egui::{ClippedPrimitive, Color32, ColorImage, Pos2, TextureFilter, TextureId
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
+    /// İlk satırın penceredeki yeri; pencerenin yalnızca bir şeridi çiziliyorsa sıfır değil.
+    pub top: i32,
 }
 
 /// Piksel dikdörtgeni; sağ ve alt kenar dahil değil.
@@ -207,8 +209,16 @@ fn add_area(areas: &mut Vec<Area>, mut area: Area) {
 
 impl Canvas<'_> {
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
-        let start = y as usize * self.width;
+        let start = (y - self.top) as usize * self.width;
         &mut self.pixels[start + x0 as usize..start + x1 as usize]
+    }
+
+    /// Alfayı doldurur. Biz kullanmıyoruz ama macOS sıfırı saydam sayıyor.
+    #[cfg(target_os = "macos")]
+    pub fn make_opaque(&mut self, area: Area) {
+        for y in area.y0..area.y1 {
+            self.row(y, area.x0, area.x1).iter_mut().for_each(|pixel| *pixel |= 0xff00_0000);
+        }
     }
 }
 
@@ -512,7 +522,7 @@ mod tests {
 
     fn draw(mesh: &Mesh, clip: Area) -> Vec<u32> {
         let mut pixels = vec![0; 16 * 16];
-        let mut canvas = Canvas { pixels: &mut pixels, width: 16 };
+        let mut canvas = Canvas { pixels: &mut pixels, width: 16, top: 0 };
         paint_mesh(&mut canvas, clip, mesh, &white(), 1.0);
         pixels
     }
@@ -608,7 +618,7 @@ mod tests {
                 let areas = renderer.damage(SIZE, 1.0, output.shapes.clone());
                 skipped += usize::from(areas != [Area { x0: 0, y0: 0, x1: 320, y1: 240 }]);
                 let primitives = ctx.tessellate(renderer.shapes_in(&areas), 1.0);
-                let mut canvas = Canvas { pixels, width: SIZE.0 };
+                let mut canvas = Canvas { pixels, width: SIZE.0, top: 0 };
                 for area in areas {
                     renderer.paint(&mut canvas, area, Color32::BLACK, 1.0, &primitives);
                 }
@@ -624,6 +634,25 @@ mod tests {
             assert_eq!(wrong, 0, "{frame}. karede {wrong} piksel yanlış");
         }
         assert!(skipped > 60, "yalnızca {skipped} karede kısmi çizim yapıldı");
+    }
+
+    #[test]
+    fn strips_add_up_to_the_whole() {
+        let color = |i: u8| Color32::from_rgba_unmultiplied(250, 40 * i, 90, 120 + 40 * i);
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(pos2(1.0, 0.5), color(0));
+        mesh.colored_vertex(pos2(15.0, 6.0), color(1));
+        mesh.colored_vertex(pos2(4.0, 15.5), color(2));
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_colored_rect(Rect::from_min_max(pos2(2.0, 3.0), pos2(9.0, 14.0)), color(3));
+        let mut pieces = Vec::new();
+        for top in [0, 5, 10, 15] {
+            let clip = Area { y0: top, y1: (top + 5).min(16), ..FULL };
+            let mut pixels = vec![0; 16 * (clip.y1 - top) as usize];
+            paint_mesh(&mut Canvas { pixels: &mut pixels, width: 16, top }, clip, &mesh, &white(), 1.0);
+            pieces.extend(pixels);
+        }
+        assert_eq!(pieces, draw(&mesh, FULL));
     }
 
     #[test]

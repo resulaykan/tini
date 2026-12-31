@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceObjC.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
@@ -302,18 +303,6 @@ void tini_macos_tray_shutdown(void) {
 void tini_macos_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
-    });
-}
-
-// softbuffer CGImage'leri DeviceRGB ile üretiyor; pencere rengi de eşleşince
-// CoreGraphics geniş gamutlu monitörlerde her karede CPU vImage dönüşümü yapmıyor.
-void tini_macos_match_window_colorspace(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        for (NSWindow *w in [NSApp windows]) {
-            if ([w.title isEqualToString:@"Tını"]) {
-                w.colorSpace = [NSColorSpace deviceRGBColorSpace];
-            }
-        }
     });
 }
 
@@ -671,3 +660,196 @@ void tini_macos_video_stop(void) {
     else dispatch_async(dispatch_get_main_queue(), work);
 }
 
+// Pencereye çizim; kullanan taraf `src/strips.rs`. Her şerit bir CALayer, içeriği bir IOSurface:
+// macOS onu kopyalamadan gösteriyor. Ekrandaki şeridin üstüne çizilmez, yedeğe çizilip değiştirilir.
+@interface TiniStrips : NSObject
+@end
+
+@implementation TiniStrips {
+    CALayer *_box;
+    NSMutableArray<CALayer *> *_layers;
+    NSMutableDictionary<NSNumber *, IOSurface *> *_shown;
+    NSMutableDictionary<NSNumber *, IOSurface *> *_drawn; // çizildi, henüz gösterilmedi
+    NSMutableArray<IOSurface *> *_spare;                  // en eskisi başta
+    NSMutableArray<NSNumber *> *_retired;                 // yedeklerin ekrandan çekildiği an
+    uint32_t _width, _height, _strip;
+    double _scale;
+    BOOL _moved, _trimming;
+}
+
+- (instancetype)initWithView:(NSView *)view {
+    self = [super init];
+    view.wantsLayer = YES;
+    if (!view.layer) return nil;
+    // Görünümün kendi resmine ihtiyacımız yok; yoksa macOS pencere boyunda boş bir tane daha tutuyor.
+    view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+    view.layer.contents = nil;
+    _box = [CALayer layer];
+    _box.anchorPoint = CGPointZero;
+    _box.masksToBounds = YES;
+    _box.geometryFlipped = !view.layer.contentsAreFlipped; // y aşağı doğru artsın
+    // En alta: pencere kapanıp açılınca çizim, üstündeki videoyu örtmesin.
+    [view.layer insertSublayer:_box atIndex:0];
+    _layers = [NSMutableArray array];
+    _shown = [NSMutableDictionary dictionary];
+    _drawn = [NSMutableDictionary dictionary];
+    _spare = [NSMutableArray array];
+    _retired = [NSMutableArray array];
+    return self;
+}
+
+- (void)resizeTo:(uint32_t)width height:(uint32_t)height strip:(uint32_t)strip scale:(double)scale {
+    if (width != _width || strip != _strip) {
+        [_spare removeAllObjects];
+        [_retired removeAllObjects];
+    }
+    _width = width;
+    _height = height;
+    _strip = strip;
+    _scale = scale;
+    [_shown removeAllObjects];
+    _moved = YES; // katmanlar yeni içerikle birlikte değişsin, arada boş görünmesin
+}
+
+- (IOSurface *)blank {
+    for (NSUInteger i = 0; i < _spare.count; i++) {
+        IOSurface *spare = _spare[i];
+        if (spare.isInUse) continue; // ekran hâlâ gösteriyor
+        [_spare removeObjectAtIndex:i];
+        [_retired removeObjectAtIndex:i];
+        return spare;
+    }
+    IOSurface *surface = [[IOSurface alloc] initWithProperties:@{
+        IOSurfacePropertyKeyWidth : @(_width),
+        IOSurfacePropertyKeyHeight : @(_strip),
+        IOSurfacePropertyKeyBytesPerElement : @4,
+        IOSurfacePropertyKeyPixelFormat : @((uint32_t)'BGRA'),
+    }];
+    // Söylenmezse macOS ekranın geniş renklerini kullanıyor, her şey olduğundan canlı görünüyor.
+    CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CFPropertyListRef named = CGColorSpaceCopyPropertyList(colors);
+    if (surface && named) IOSurfaceSetValue((__bridge IOSurfaceRef)surface, kIOSurfaceColorSpace, named);
+    if (named) CFRelease(named);
+    CGColorSpaceRelease(colors);
+    return surface;
+}
+
+- (uint32_t *)lock:(size_t)index keep:(BOOL)keep stride:(size_t *)stride {
+    IOSurface *surface = [self blank];
+    if (!surface || [surface lockWithOptions:0 seed:NULL] != KERN_SUCCESS) return NULL;
+    IOSurface *shown = _shown[@(index)];
+    if (keep && shown && [shown lockWithOptions:kIOSurfaceLockReadOnly seed:NULL] == KERN_SUCCESS) {
+        memcpy(surface.baseAddress, shown.baseAddress, (size_t)surface.bytesPerRow * _strip);
+        [shown unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
+    }
+    _drawn[@(index)] = surface;
+    *stride = (size_t)surface.bytesPerRow / 4;
+    return surface.baseAddress;
+}
+
+- (void)present {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (_moved) [self layOut];
+    NSNumber *now = @(CACurrentMediaTime());
+    for (NSNumber *index in _drawn) {
+        IOSurface *surface = _drawn[index], *old = _shown[index];
+        [surface unlockWithOptions:0 seed:NULL];
+        _layers[index.unsignedIntegerValue].contents = surface;
+        _shown[index] = surface;
+        if (old) {
+            [_spare addObject:old];
+            [_retired addObject:now];
+        }
+    }
+    [_drawn removeAllObjects];
+    [CATransaction commit];
+    [self trimLater];
+}
+
+- (void)layOut {
+    _moved = NO;
+    _box.bounds = CGRectMake(0, 0, _width / _scale, _height / _scale);
+    _box.position = CGPointZero;
+    NSUInteger count = (_height + _strip - 1) / _strip;
+    while (_layers.count > count) {
+        [_layers.lastObject removeFromSuperlayer];
+        [_layers removeLastObject];
+    }
+    while (_layers.count < count) {
+        CALayer *layer = [CALayer layer];
+        layer.anchorPoint = CGPointZero;
+        layer.contentsGravity = kCAGravityTopLeft;
+        layer.opaque = YES;
+        [_box addSublayer:layer];
+        [_layers addObject:layer];
+    }
+    [_layers enumerateObjectsUsingBlock:^(CALayer *layer, NSUInteger i, BOOL *stop) {
+        (void)stop;
+        layer.contentsScale = self->_scale;
+        layer.bounds = CGRectMake(0, 0, self->_width / self->_scale, self->_strip / self->_scale);
+        layer.position = CGPointMake(0, i * self->_strip / self->_scale);
+    }];
+}
+
+// Kaydırma bitince yedekler boşuna yer tutmasın. Yedek kalmayınca kendiliğinden durur.
+- (void)trimLater {
+    if (_trimming || !_spare.count) return;
+    _trimming = YES;
+    __weak TiniStrips *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [weak trim];
+    });
+}
+
+- (void)trim {
+    _trimming = NO;
+    double limit = CACurrentMediaTime() - 1;
+    while (_retired.count && _retired[0].doubleValue < limit) {
+        [_spare removeObjectAtIndex:0];
+        [_retired removeObjectAtIndex:0];
+    }
+    [self trimLater];
+}
+
+- (void)dealloc {
+    [_box removeFromSuperlayer];
+    // Ekran sunucusu gizli pencerenin son görüntüsünü bırakmıyor, o da bize yazılıyor. Pencere
+    // ekrandan gerçekten çekilsin diye biraz bekleyip içini boşaltıyoruz.
+    NSArray<IOSurface *> *left = _shown.allValues;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        for (IOSurface *surface in left) [surface setPurgeable:kIOSurfacePurgeableEmpty oldState:NULL];
+    });
+}
+
+@end
+
+void *tini_macos_strips_new(void *view) {
+    @autoreleasepool {
+        return (void *)CFBridgingRetain([[TiniStrips alloc] initWithView:(__bridge NSView *)view]);
+    }
+}
+
+void tini_macos_strips_resize(void *strips, uint32_t width, uint32_t height, uint32_t strip, double scale) {
+    @autoreleasepool {
+        [(__bridge TiniStrips *)strips resizeTo:width height:height strip:strip scale:scale];
+    }
+}
+
+uint32_t *tini_macos_strips_lock(void *strips, size_t index, int32_t keep, size_t *stride) {
+    @autoreleasepool {
+        return [(__bridge TiniStrips *)strips lock:index keep:keep stride:stride];
+    }
+}
+
+void tini_macos_strips_present(void *strips) {
+    @autoreleasepool {
+        [(__bridge TiniStrips *)strips present];
+    }
+}
+
+void tini_macos_strips_free(void *strips) {
+    @autoreleasepool {
+        CFBridgingRelease(strips);
+    }
+}

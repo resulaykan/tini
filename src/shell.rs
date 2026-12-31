@@ -40,7 +40,11 @@ pub type NativeWindow = ();
 
 use crate::gpu::Gpu;
 use crate::memory;
-use crate::raster::{Canvas, Renderer};
+#[cfg(not(target_os = "macos"))]
+use crate::raster::Canvas;
+use crate::raster::Renderer;
+#[cfg(target_os = "macos")]
+use crate::strips::Strips;
 
 /// İşlemciyle çizerken, animasyonlarda bile saniyede en çok ~60 kare.
 const FRAME: Duration = Duration::from_millis(16);
@@ -135,12 +139,13 @@ pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> R
     shell.error.map_or(Ok(()), Err)
 }
 
+#[cfg(not(target_os = "macos"))]
+type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
+#[cfg(target_os = "macos")]
+type Surface = Strips;
+
 enum Output {
-    Cpu {
-        surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-        #[cfg(target_os = "macos")]
-        pixels: Vec<u32>,
-    },
+    Cpu(Surface),
     Gpu(Box<Gpu>),
 }
 
@@ -267,13 +272,6 @@ impl<S: Screen> Shell<S> {
             attributes = attributes.with_position(PhysicalPosition::new(x, y));
         }
         let window = Rc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
-        #[cfg(target_os = "macos")]
-        unsafe {
-            unsafe extern "C" {
-                fn tini_macos_match_window_colorspace();
-            }
-            tini_macos_match_window_colorspace();
-        }
         let input = egui_winit::State::new(
             self.ctx.clone(),
             ViewportId::ROOT,
@@ -293,7 +291,7 @@ impl<S: Screen> Shell<S> {
         let gpu = self.screen.wants_gpu() && !self.gpu_failed;
         if matches!(
             (&open.output, gpu),
-            (Some(Output::Gpu(_)), true) | (Some(Output::Cpu { .. }), false)
+            (Some(Output::Gpu(_)), true) | (Some(Output::Cpu(_)), false)
         ) {
             return Ok(());
         }
@@ -320,13 +318,14 @@ impl<S: Screen> Shell<S> {
         } else if !self.gpu_failed {
             self.screen.graphics_changed(Graphics::Cpu);
         }
-        let context = softbuffer::Context::new(open.window.clone()).map_err(|e| e.to_string())?;
-        let surface = softbuffer::Surface::new(&context, open.window.clone());
-        open.output = Some(Output::Cpu {
-            surface: surface.map_err(|e| e.to_string())?,
-            #[cfg(target_os = "macos")]
-            pixels: Vec::new(),
-        });
+        #[cfg(target_os = "macos")]
+        let surface = Strips::new(&open.window)?;
+        #[cfg(not(target_os = "macos"))]
+        let surface = {
+            let context = softbuffer::Context::new(open.window.clone()).map_err(|e| e.to_string())?;
+            softbuffer::Surface::new(&context, open.window.clone()).map_err(|e| e.to_string())?
+        };
+        open.output = Some(Output::Cpu(surface));
         Ok(())
     }
 
@@ -466,38 +465,31 @@ impl<S: Screen> Shell<S> {
                 open.output = None;
                 self.ctx.request_repaint();
             }
-        } else if let Some(Output::Cpu { surface, #[cfg(target_os = "macos")] pixels }) = &mut open.output {
-            if resized && let Err(e) = surface.resize(width, height) {
-                self.error = Some(e.to_string());
-                return event_loop.exit();
-            }
+        } else if let Some(Output::Cpu(surface)) = &mut open.output {
             #[cfg(target_os = "macos")]
             {
-                let needed = size.0 * size.1;
-                if pixels.len() != needed {
-                    pixels.resize(needed, 0);
-                    self.renderer.forget();
+                let _ = (width, height);
+                if resized {
+                    surface.resize(open.size, open.window.scale_factor());
                 }
                 let damage = self.renderer.damage(size, scale, output.shapes);
                 if !damage.is_empty() {
-                    let shapes = self.renderer.shapes_in(&damage);
-                    let primitives = self.ctx.tessellate(shapes, scale);
-                    let mut canvas = Canvas { pixels, width: size.0 };
-                    for area in &damage {
-                        self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
-                    }
-                    if let Ok(mut buffer) = surface.buffer_mut() {
-                        if buffer.len() == pixels.len() {
-                            buffer.copy_from_slice(pixels);
-                            if buffer.present().is_err() {
-                                self.renderer.forget();
-                            }
-                        }
+                    let primitives = self.ctx.tessellate(self.renderer.shapes_in(&damage), scale);
+                    let renderer = &self.renderer;
+                    let painted = surface.draw(&damage, |canvas, area| {
+                        renderer.paint(canvas, area, background, scale, &primitives);
+                    });
+                    if !painted {
+                        self.renderer.forget();
                     }
                 }
             }
             #[cfg(not(target_os = "macos"))]
             {
+                if resized && let Err(e) = surface.resize(width, height) {
+                    self.error = Some(e.to_string());
+                    return event_loop.exit();
+                }
                 let Ok(mut buffer) = surface.buffer_mut() else { return };
                 if buffer.age() != 1 {
                     self.renderer.forget(); // tamponda önceki kare yok
@@ -506,7 +498,7 @@ impl<S: Screen> Shell<S> {
                 if !damage.is_empty() {
                     let shapes = self.renderer.shapes_in(&damage);
                     let primitives = self.ctx.tessellate(shapes, scale);
-                    let mut canvas = Canvas { pixels: &mut buffer, width: size.0 };
+                    let mut canvas = Canvas { pixels: &mut buffer, width: size.0, top: 0 };
                     for area in &damage {
                         self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
                     }
