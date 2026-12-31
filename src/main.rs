@@ -5,6 +5,8 @@ mod alarm;
 mod api;
 mod app;
 mod autostart;
+#[cfg(target_os = "macos")]
+mod brave;
 mod covers;
 mod discord;
 mod equalizer;

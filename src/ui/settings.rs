@@ -373,6 +373,15 @@ impl App {
             if self.account == Account::SignedOut && primary_button(ui, "Oturum aç") {
                 actions.push(Action::SignIn);
             }
+            #[cfg(target_os = "macos")]
+            if self.account == Account::SignedOut && crate::brave::is_installed() {
+                ui.add_space(12.0);
+                let about = "Google bu pencereyi reddederse: Brave'de açık olan YouTube Music oturumunu kullanır.";
+                let row = label(ui, "Brave ile giriş", about);
+                if outlined(ui, row.right_center(), Align2::RIGHT_CENTER, "Brave ile giriş").0 {
+                    actions.push(Action::SignInWithBrave);
+                }
+            }
             return;
         }
         let profile = self.profile.clone().unwrap_or_default();

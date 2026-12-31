@@ -429,8 +429,18 @@ impl App {
                 if primary_button(ui, "Oturum aç") {
                     actions.push(Action::SignIn);
                 }
+                #[cfg(target_os = "macos")]
+                if crate::brave::is_installed() {
+                    ui.add_space(10.0);
+                    if outlined(ui, ui.cursor().min, Align2::LEFT_TOP, "Brave ile giriş").0 {
+                        actions.push(Action::SignInWithBrave);
+                    }
+                }
             }),
             Account::SigningIn => region(ui, "signing in", inside, |ui| {
+                #[cfg(target_os = "macos")]
+                let text = "Açılan pencerede girişi tamamla. Brave ile giriyorsan sorulan izinleri ver.";
+                #[cfg(not(target_os = "macos"))]
                 let text = "Açılan pencerede Google hesabınla giriş yap.";
                 ui.label(RichText::new(text).font(fonts::regular(13.5)).color(c.muted));
             }),

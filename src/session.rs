@@ -15,6 +15,9 @@ use wry::cookie::{Cookie, Expiration};
 
 pub const ORIGIN: &str = "https://music.youtube.com";
 const TEMP_PREFIX: &str = "cerez-";
+/// Oturum Brave'den alındıysa çerezlerin sonunda durur; yenilerken de oraya bakılır.
+#[cfg(target_os = "macos")]
+const BRAVE_MARK: &str = "# Kaynak: Brave\n";
 
 pub struct Session {
     /// Çerezler, yt-dlp'nin de okuduğu Netscape biçiminde.
@@ -38,6 +41,18 @@ impl Session {
         }
         let session = Self { jar };
         (session.api_key().is_some() && session.get("LOGIN_INFO").is_some()).then_some(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn from_brave(cookies: &[Cookie<'_>]) -> Option<Self> {
+        let mut session = Self::from_cookies(cookies)?;
+        session.jar.push_str(BRAVE_MARK);
+        Some(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_from_brave(&self) -> bool {
+        self.jar.ends_with(BRAVE_MARK)
     }
 
     pub fn load() -> Option<Self> {

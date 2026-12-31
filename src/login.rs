@@ -82,7 +82,13 @@ impl Keeper {
 
     /// `old` artık geçmiyor. Birkaç saniye sürebilir; arayüz thread'inden çağırma.
     pub fn renew(&self, old: &Arc<Session>) -> Option<Arc<Session>> {
-        self.renew_with(old, || open(QUIET_FLAG).ok())
+        self.renew_with(old, || {
+            #[cfg(target_os = "macos")]
+            if old.is_from_brave() {
+                return crate::brave::renew();
+            }
+            open(QUIET_FLAG).ok()
+        })
     }
 
     fn renew_with(

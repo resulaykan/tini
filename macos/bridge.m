@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <Security/Security.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -284,6 +285,56 @@ void tini_macos_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
     });
+}
+
+// Anahtar Zinciri'ndeki bir parolayı okur. macOS gerekirse kullanıcıya Tını'nın adıyla sorar;
+// o sırada çağıran thread bekler. Dönen değer 0 ise `out` doludur.
+int32_t tini_macos_keychain_password(const char *name, const char *account, uint8_t *out, size_t size, size_t *length) {
+    @autoreleasepool {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService : @(name),
+            (__bridge id)kSecAttrAccount : @(account),
+            (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitOne,
+            (__bridge id)kSecReturnData : @YES,
+        };
+        CFTypeRef found = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
+        if (status != errSecSuccess) return status;
+        NSData *data = CFBridgingRelease(found);
+        if (data.length > size) return errSecBufferTooSmall;
+        memcpy(out, data.bytes, data.length);
+        *length = data.length;
+        return errSecSuccess;
+    }
+}
+
+// macOS'un klasör seçme penceresini `path`te açar. Kullanıcı onaylarsa macOS yalnızca o klasörü
+// bu uygulamaya açar. Ana thread'den çağırma: pencere kapanana kadar bekler. 1: o klasör seçildi.
+int32_t tini_macos_ask_folder(const char *path, const char *message, const char *button) {
+    NSURL *wanted = [NSURL fileURLWithPath:@(path) isDirectory:YES];
+    NSString *text = @(message), *label = @(button);
+    static NSURL *granted = nil; // izin bu adres yaşadıkça geçerli olabilir
+    __block BOOL chosen = NO;
+    dispatch_semaphore_t closed = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        panel.directoryURL = wanted;
+        panel.message = text;
+        panel.prompt = label;
+        [panel beginWithCompletionHandler:^(NSModalResponse response) {
+            if (response == NSModalResponseOK && [panel.URL.path isEqualToString:wanted.path]) {
+                granted = panel.URL;
+                chosen = YES;
+            }
+            dispatch_semaphore_signal(closed);
+        }];
+    });
+    dispatch_semaphore_wait(closed, DISPATCH_TIME_FOREVER);
+    return chosen ? 1 : 0;
 }
 
 // Kes/kopyala/yapıştır kısayolları macOS'ta menüden geçiyor; bu menü yoksa giriş sayfasında çalışmıyorlar.

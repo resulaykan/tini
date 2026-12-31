@@ -50,6 +50,7 @@ fn build_macos_bridge() {
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=MediaPlayer");
+    println!("cargo:rustc-link-lib=framework=Security");
 }
 
 #[cfg(target_os = "windows")]

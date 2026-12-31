@@ -211,6 +211,8 @@ pub enum Action {
     /// Ekolayzırın bandı sürükleniyor; ayar dosyası her adımda yazılmasın.
     Equalizer(Gains),
     SignIn,
+    #[cfg(target_os = "macos")]
+    SignInWithBrave,
     SignOut,
     /// Kullanıcı buna tıklayacak gibi duruyor; adresini şimdiden buldur.
     Hint(String),
@@ -823,7 +825,9 @@ impl App {
                 (self.settings.equalizer, self.settings.bands) = (true, gains);
                 self.player.set_equalizer(&gains);
             }
-            Action::SignIn => self.sign_in(),
+            Action::SignIn => self.sign_in(login::open_window),
+            #[cfg(target_os = "macos")]
+            Action::SignInWithBrave => self.sign_in(crate::brave::sign_in),
             Action::SignOut => self.sign_out(),
             Action::Hint(id) => self.hint(id),
         }
@@ -1435,13 +1439,13 @@ impl App {
 
     // --- Hesap ----------------------------------------------------------------------
 
-    fn sign_in(&mut self) {
+    fn sign_in(&mut self, ask: fn() -> Result<Session, String>) {
         if self.account != Account::SignedOut {
             return;
         }
         self.account = Account::SigningIn;
         self.library_error = None;
-        self.outbox.run(|| Msg::SignInEnded(login::open_window()));
+        self.outbox.run(move || Msg::SignInEnded(ask()));
     }
 
     fn sign_out(&mut self) {
