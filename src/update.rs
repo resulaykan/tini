@@ -28,15 +28,23 @@ pub const CHANGES: &str = "https://github.com/resulaykan/tini-indir/releases";
 
 /// Bundan yeni bir sürüm varsa onu döner.
 pub fn look(agent: &ureq::Agent) -> Result<Option<Release>, String> {
-    // GitHub adını söylemeyen programa yanıt vermiyor.
-    let answer = agent.get(LATEST).header("User-Agent", "Tini").call();
-    let page = answer
-        .map_err(|e| format!("GitHub adresine ulaşılamadı: {e}"))?
-        .body_mut()
-        .read_json()
-        .map_err(|e| format!("Yanıt okunamadı: {e}"))?;
-    let release = Release::parse(&page, HOME, PACKAGE).ok_or("Yayımlanmış sürüm bulunamadı")?;
-    Ok(Some(release).filter(|release| release.is_newer_than(Some(VERSION))))
+    #[cfg(not(windows))]
+    {
+        let _ = agent;
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        // GitHub adını söylemeyen programa yanıt vermiyor.
+        let answer = agent.get(LATEST).header("User-Agent", "Tini").call();
+        let page = answer
+            .map_err(|e| format!("GitHub adresine ulaşılamadı: {e}"))?
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("Yanıt okunamadı: {e}"))?;
+        let release = Release::parse(&page, HOME, PACKAGE).ok_or("Yayımlanmış sürüm bulunamadı")?;
+        Ok(Some(release).filter(|release| release.is_newer_than(Some(VERSION))))
+    }
 }
 
 /// `exe`nin yerine yenisini koyar. Bir adım tutmazsa eskisi olduğu gibi kalır.

@@ -3,8 +3,11 @@
 //! Burada alarmın kendisi ve Windows'tan istedikleri var; çaldığında olanlar `app/waking.rs`'te.
 
 use serde_json::{Value, json};
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_LOOP, SND_NODEFAULT};
+#[cfg(windows)]
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::api::{Playlist, Track};
@@ -112,23 +115,102 @@ pub fn weekday(day: i64) -> usize {
     (day + 3).rem_euclid(7) as usize
 }
 
-/// Bilgisayar kendiliğinden uykuya geçmesin (ekran kapanabilir). Çağıran thread yaşadıkça geçerli.
+/// Bilgisayar kendiliğinden uykuya geçmesin (ekran kapanabilir).
 pub fn keep_awake(on: bool) {
-    let state = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
-    // SAFETY: yalnızca bu thread'in isteğini değiştiriyor.
-    unsafe { SetThreadExecutionState(state) };
+    #[cfg(windows)]
+    {
+        let state = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+        // SAFETY: yalnızca bu thread'in isteğini değiştiriyor.
+        unsafe { SetThreadExecutionState(state) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Mutex;
+        static CAFFEINATE: Mutex<Option<Child>> = Mutex::new(None);
+        let mut guard = CAFFEINATE.lock().unwrap();
+        if on {
+            if guard.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none()) {
+                return;
+            }
+            let pid = std::process::id().to_string();
+            *guard = Command::new("/usr/bin/caffeinate")
+                .args(["-i", "-w", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok();
+        } else if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
-/// Müzik gelmezse (internet kopmuşsa) çalan, Windows'un kendi alarm sesi.
+/// Müzik gelmezse (internet kopmuşsa) çalan sistem alarm sesi.
 pub fn ring_backup(on: bool) -> bool {
-    let folder = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let path = HSTRING::from(format!(r"{folder}\Media\Alarm01.wav"));
-    let flags = SND_FILENAME | SND_ASYNC | SND_LOOP | SND_NODEFAULT;
-    // SAFETY: yazı çağrı boyunca yaşıyor; `null` çalanı susturuyor.
-    unsafe {
-        match on {
-            true => PlaySoundW(&path, None, flags).as_bool(),
-            false => PlaySoundW(PCWSTR::null(), None, SND_ASYNC).as_bool(),
+    #[cfg(windows)]
+    {
+        let folder = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let path = HSTRING::from(format!(r"{folder}\Media\Alarm01.wav"));
+        let flags = SND_FILENAME | SND_ASYNC | SND_LOOP | SND_NODEFAULT;
+        // SAFETY: yazı çağrı boyunca yaşıyor; `null` çalanı susturuyor.
+        unsafe {
+            match on {
+                true => PlaySoundW(&path, None, flags).as_bool(),
+                false => PlaySoundW(PCWSTR::null(), None, SND_ASYNC).as_bool(),
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        static RINGING: AtomicBool = AtomicBool::new(false);
+        static PLAYER: Mutex<Option<Child>> = Mutex::new(None);
+        if on {
+            if RINGING.swap(true, Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::spawn(|| {
+                while RINGING.load(Ordering::SeqCst) {
+                    let child = Command::new("/usr/bin/afplay")
+                        .arg("/System/Library/Sounds/Glass.aiff")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                    let Ok(child) = child else { break };
+                    *PLAYER.lock().unwrap() = Some(child);
+                    loop {
+                        if !RINGING.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let done = PLAYER
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .map_or(true, |c| c.try_wait().ok().flatten().is_some());
+                        if done {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if RINGING.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    }
+                }
+            });
+            true
+        } else {
+            RINGING.store(false, Ordering::SeqCst);
+            if let Some(mut child) = PLAYER.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            true
         }
     }
 }

@@ -5,8 +5,12 @@
 //! türü ve uzunluğu, küçük bayt önce. Discord bizi, geliştirici sayfasında Tını adına açılmış
 //! uygulamanın kimliğiyle tanıyor; o uygulamanın adı profilde görünüyor.
 
+#[cfg(windows)]
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -141,8 +145,13 @@ impl Discord {
     }
 }
 
+#[cfg(windows)]
+type Pipe = File;
+#[cfg(unix)]
+type Pipe = UnixStream;
+
 fn talk(pipe: &str, app: &str, rx: &Receiver<Option<Activity>>, report: impl Fn(Status)) {
-    let mut connection: Option<File> = None;
+    let mut connection: Option<Pipe> = None;
     let mut wanted: Option<Activity> = None;
     let mut last: Option<Instant> = None;
     loop {
@@ -208,7 +217,8 @@ const CLOSE: u32 = 2;
 const PING: u32 = 3;
 const PONG: u32 = 4;
 
-fn connect(pipe: &str, app: &str) -> Result<File, Failure> {
+#[cfg(windows)]
+fn connect(pipe: &str, app: &str) -> Result<Pipe, Failure> {
     // Boruyu dinleyen program yalnızca kim olduğumuzu görebilsin, bizim adımıza iş yapamasın.
     const SECURITY_IDENTIFICATION: u32 = 0x1_0000;
     let open = |i: u32| {
@@ -224,6 +234,30 @@ fn connect(pipe: &str, app: &str) -> Result<File, Failure> {
     write(&mut file, HANDSHAKE, &json!({ "v": 1, "client_id": app }))?;
     read(&mut file)?; // READY
     Ok(file)
+}
+
+#[cfg(unix)]
+fn connect(_pipe: &str, app: &str) -> Result<Pipe, Failure> {
+    let bases = [
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("TMPDIR"),
+        std::env::var_os("TMP"),
+        Some("/tmp".into()),
+    ];
+    let mut stream = None;
+    'outer: for base in bases.into_iter().flatten() {
+        let dir = std::path::PathBuf::from(base);
+        for i in 0..10 {
+            if let Ok(s) = UnixStream::connect(dir.join(format!("discord-ipc-{i}"))) {
+                stream = Some(s);
+                break 'outer;
+            }
+        }
+    }
+    let mut stream = stream.ok_or(Failure::Gone)?;
+    write(&mut stream, HANDSHAKE, &json!({ "v": 1, "client_id": app }))?;
+    read(&mut stream)?; // READY
+    Ok(stream)
 }
 
 fn set_activity(pipe: &mut (impl Read + Write), activity: Option<&Activity>) -> Result<(), Failure> {

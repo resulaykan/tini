@@ -12,7 +12,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use egui::Color32;
-use windows::Win32::Foundation::HWND;
 
 use crate::api::{
     Addition, ApiError, Choice, Client, Details, Extras, Fields, Kind, Playlist, PlaylistPage,
@@ -1806,13 +1805,28 @@ impl App {
         let (id, client) = (track.id.clone(), self.client.clone());
         match (self.tab, &self.lyrics, &self.related) {
             _ if !self.player_page => {}
-            (Tab::Lyrics, Lazy::NotAsked, _) => match extras.lyrics.clone() {
-                Some(page) => {
-                    self.lyrics = Lazy::Loading;
-                    self.outbox.run(move || Msg::Lyrics(id, client.lyrics(&page)));
-                }
-                None => self.lyrics = Lazy::Missing(NO_LYRICS.into()),
-            },
+            (Tab::Lyrics, Lazy::NotAsked, _) => {
+                let page = extras.lyrics.clone();
+                let track = track.clone();
+                self.lyrics = Lazy::Loading;
+                self.outbox.run(move || {
+                    // Önce YouTube Music sorgulanır; zamanlı söz varsa hemen kullanılır.
+                    let yt = match page {
+                        Some(page) => client.lyrics(&page),
+                        None => Ok(None),
+                    };
+                    if let Ok(Some(ref lyrics)) = yt
+                        && lyrics.timed
+                    {
+                        return Msg::Lyrics(id, yt);
+                    }
+                    // YouTube zamanlı söz vermediyse LRCLIB'den gerçek zamanlı söz dene.
+                    if let Some(synced) = crate::lyrics::from_lrclib(&client.agent, &track) {
+                        return Msg::Lyrics(id, Ok(Some(synced)));
+                    }
+                    Msg::Lyrics(id, yt)
+                });
+            }
             (Tab::Related, _, Lazy::NotAsked) => match extras.related.clone() {
                 Some(page) => {
                     self.related = Lazy::Loading;
@@ -2112,7 +2126,7 @@ impl Screen for App {
         self.changed = true;
     }
 
-    fn window_created(&mut self, window: HWND) {
+    fn window_created(&mut self, window: crate::shell::NativeWindow) {
         let outbox = self.outbox.clone();
         // Olmazsa yalnızca klavyenin medya tuşları çalışmaz.
         self.media = MediaKeys::new(window, move |button| outbox.send(Msg::Media(button))).ok();

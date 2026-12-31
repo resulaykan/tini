@@ -133,7 +133,7 @@ pub fn draw(ui: &mut Ui, now: &Now, cover: Option<(&TextureHandle, Color32)>) ->
     press
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use egui::{ColorImage, Context, Event, Key, Modifiers, PointerButton, Pos2, TextureOptions};
 

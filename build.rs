@@ -1,16 +1,59 @@
-//! Exe'nin simgesi: Windows'un `.res` dosyasını elle yazıp bağlayıcıya veriyoruz.
+//! Platform derleme betiği: Windows'ta `.res` simgesi, macOS'ta AppKit/MediaPlayer köprüsü.
 
 use std::path::Path;
 
+#[cfg(target_os = "windows")]
 include!("src/mark.rs");
 
+#[cfg(target_os = "windows")]
 const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
+#[cfg(target_os = "windows")]
 const RT_ICON: u16 = 3;
+#[cfg(target_os = "windows")]
 const RT_GROUP_ICON: u16 = 14;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/mark.rs");
+
+    #[cfg(target_os = "windows")]
+    build_windows_icon();
+
+    #[cfg(target_os = "macos")]
+    build_macos_bridge();
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_bridge() {
+    println!("cargo:rerun-if-changed=macos/bridge.m");
+    let out_dir = Path::new(&std::env::var_os("OUT_DIR").unwrap()).to_path_buf();
+    let obj = out_dir.join("tini_macos_bridge.o");
+    let lib = out_dir.join("libtini_macos_bridge.a");
+
+    let status = std::process::Command::new("clang")
+        .args(["-c", "-fobjc-arc", "-O2", "macos/bridge.m", "-o"])
+        .arg(&obj)
+        .status()
+        .expect("clang çalıştırılamadı");
+    assert!(status.success(), "macos/bridge.m derlenemedi");
+
+    let status = std::process::Command::new("ar")
+        .args(["crus"])
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("ar çalıştırılamadı");
+    assert!(status.success(), "libtini_macos_bridge.a oluşturulamadı");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=tini_macos_bridge");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=MediaPlayer");
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_icon() {
     let mut file = resource(0, 0, &[]); // her .res böyle boş bir kayıtla başlıyor
     let mut group = [0u16, 1, SIZES.len() as u16].map(u16::to_le_bytes).concat();
     for (id, size) in (1..).zip(SIZES) {
@@ -26,7 +69,7 @@ fn main() {
     println!("cargo:rustc-link-arg-bins={}", path.display());
 }
 
-/// Tek kayıt: başlık, ardından dört bayta tamamlanmış veri.
+#[cfg(target_os = "windows")]
 fn resource(kind: u16, id: u16, data: &[u8]) -> Vec<u8> {
     let mut entry = [data.len() as u32, 32].map(u32::to_le_bytes).concat();
     entry.extend([0xFFFF, kind, 0xFFFF, id].map(u16::to_le_bytes).concat());
@@ -36,7 +79,7 @@ fn resource(kind: u16, id: u16, data: &[u8]) -> Vec<u8> {
     entry
 }
 
-/// Simgenin içindeki resim: BMP başlığı, alttan üste mavi-yeşil-kırmızı-saydamlık, boş maske.
+#[cfg(target_os = "windows")]
 fn image(size: u32) -> Vec<u8> {
     let mut image = [40, size, size * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
     for row in icon_pixels(size).chunks(size as usize * 4).rev() {

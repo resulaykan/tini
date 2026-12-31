@@ -14,6 +14,10 @@ sha1 = "0.11.0"
 softbuffer = { version = "0.4", default-features = false }
 symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4"] }
 ureq = { version = "3", features = ["json"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+wry = "0.58"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation",
     "Media",
@@ -41,5 +45,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-wry = "0.58"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+sha2 = "0.10"

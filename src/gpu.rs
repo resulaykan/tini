@@ -7,7 +7,11 @@
 //! Direct3D'nin mantığı: köşeleri ve resimleri karta yükle, "şu üçgenleri şu resimle boya"
 //! de, sonunda arka tamponu ekrana ver. Buradaki `unsafe`lerin hepsi C arayüzü çağrısı.
 
-use std::collections::HashMap;
+#![cfg_attr(not(windows), allow(dead_code, unused_variables))]
+
+#[cfg(windows)]
+mod d3d11 {
+    use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -553,5 +557,45 @@ pub mod tests {
                 Ok(pixels)
             }
         }
+    }
+}
+}
+
+#[cfg(windows)]
+pub use d3d11::Gpu;
+
+#[cfg(not(windows))]
+pub struct Gpu {
+    pub name: String,
+}
+
+#[cfg(not(windows))]
+impl Gpu {
+    pub fn new(_window: crate::shell::NativeWindow) -> Result<Self, String> {
+        Err("macOS'ta işlemci çizimi kullanılıyor".into())
+    }
+
+    pub fn upload(&mut self, _id: egui::TextureId, _image: &egui::ColorImage, _smooth: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn update_textures(&mut self, _delta: &egui::epaint::textures::TexturesDelta) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn free_textures(&mut self, _delta: &egui::epaint::textures::TexturesDelta) {}
+
+    pub fn resize(&mut self, _size: (u32, u32)) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn paint(
+        &mut self,
+        _areas: &[crate::raster::Area],
+        _background: egui::Color32,
+        _scale: f32,
+        _primitives: &[egui::ClippedPrimitive],
+    ) -> Result<(), String> {
+        Ok(())
     }
 }

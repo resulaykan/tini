@@ -270,7 +270,9 @@ fn run_yt_dlp(
         .transpose()
         .map_err(|e| format!("Çerez dosyası yazılamadı: {e}"))?;
 
-    let node = Tool::Node.own(&session::data_dir());
+    let node = Tool::Node
+        .own(&session::data_dir())
+        .or_else(|| Tool::Node.on_path());
     let node = node.map_or_else(|| "node".into(), |exe| format!("node:{}", exe.display()));
     let mut command = Command::new(exe);
     command

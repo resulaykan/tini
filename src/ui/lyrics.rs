@@ -50,9 +50,13 @@ pub fn view(
 
     let mut y = 28.0;
     let place = |(i, line): (usize, &crate::lyrics::Line)| {
-        let text = wrapped(ui, &line.text, fonts::bold(23.0), c.text, width - 24.0);
-        let under = turkish.get(i).filter(|text| !text.is_empty());
-        let under = under.map(|text| wrapped(ui, text, fonts::regular(16.0), c.text, width - 24.0));
+        let translated = turkish.get(i).filter(|text| !text.is_empty());
+        let (main, sub) = match translated {
+            Some(tr) => (tr.as_str(), Some(line.text.as_str())),
+            None => (line.text.as_str(), None),
+        };
+        let text = wrapped(ui, main, fonts::bold(23.0), c.text, width - 24.0);
+        let under = sub.map(|text| wrapped(ui, text, fonts::regular(16.0), c.text, width - 24.0));
         let top = y;
         let height = text.size().y + under.as_ref().map_or(0.0, |under| UNDER + under.size().y);
         y += height + GAP;
@@ -147,7 +151,7 @@ pub fn translate_button(ui: &Ui, on: bool, translation: &Lazy<Vec<String>>) -> b
     let about = match translation {
         Lazy::Missing(why) if on => format!("{why}\nYeniden denemek için tıkla."),
         _ if on => "Çeviriyi gizle".to_owned(),
-        _ => "Satırların altında Türkçesini göster.\nSözler çevrilmek üzere MyMemory adlı servise gönderilir."
+        _ => "Sözleri Türkçe göster, orijinali altında kalsın.\nSözler çevrilmek üzere MyMemory adlı servise gönderilir."
             .to_owned(),
     };
     let loading = on && matches!(translation, Lazy::Loading);
@@ -176,10 +180,12 @@ fn still(ui: &mut Ui, song: &str, lyrics: &Lyrics, turkish: &[String]) {
         let c = colors();
         if turkish.iter().any(|text| !text.is_empty()) {
             ui.spacing_mut().item_spacing.y = 2.0;
-            for (line, under) in lyrics.lines.iter().zip(turkish) {
-                ui.label(RichText::new(&line.text).font(fonts::regular(17.0)).color(c.text));
-                if !under.is_empty() {
-                    ui.label(RichText::new(under).font(fonts::regular(14.0)).color(c.muted));
+            for (line, tr) in lyrics.lines.iter().zip(turkish) {
+                if !tr.is_empty() {
+                    ui.label(RichText::new(tr).font(fonts::regular(17.0)).color(c.text));
+                    ui.label(RichText::new(&line.text).font(fonts::regular(14.0)).color(c.muted));
+                } else {
+                    ui.label(RichText::new(&line.text).font(fonts::regular(17.0)).color(c.text));
                 }
                 ui.add_space(9.0);
             }

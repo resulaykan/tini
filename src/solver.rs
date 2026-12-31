@@ -171,8 +171,11 @@ struct Node(Child);
 
 impl Node {
     fn start(args: &[&str]) -> Result<Self, String> {
-        let own = Tool::Node.own(&session::data_dir());
-        let mut command = Command::new(own.unwrap_or_else(|| "node".into()));
+        let exe = Tool::Node
+            .own(&session::data_dir())
+            .or_else(|| Tool::Node.on_path())
+            .unwrap_or_else(|| "node".into());
+        let mut command = Command::new(exe);
         command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {

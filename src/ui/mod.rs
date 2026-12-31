@@ -37,7 +37,7 @@ mod search;
 mod repair;
 mod settings;
 mod stats;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;
 pub mod tray;
 mod widgets;
@@ -263,9 +263,17 @@ impl App {
             let small_sidebar = !self.settings.small_sidebar;
             actions.push(Action::Change(Settings { small_sidebar, ..self.settings.clone() }));
         }
+        let brand = Rect::from_min_max(pos2(bar.left() + 64.0, y - 18.0), pos2(bar.left() + 150.0, y + 18.0));
+        let brand_btn = ui
+            .interact(brand, ui.scope_id().with("brand_home"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Ana sayfa");
         logo(ui, pos2(bar.left() + 82.0, y), 13.0);
         let name = pos2(bar.left() + 102.0, y - 1.0);
         ui.painter().text(name, Align2::LEFT_CENTER, "Tını", fonts::bold(20.0), c.text);
+        if brand_btn.clicked() {
+            actions.push(Action::Go(Section::Home));
+        }
 
         if (self.pages.len() > 1 || self.player_page)
             && small_icon(ui, "back", icons::BACK, square(SIDEBAR + 6.0, 36.0), "Geri", c.text)

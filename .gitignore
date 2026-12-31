@@ -2,3 +2,6 @@
 /paket
 /tini.exe
 /tini.exe.*
+/.build_macos_tmp
+/*.app
+.DS_Store

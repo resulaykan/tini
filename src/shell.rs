@@ -10,19 +10,33 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Pos2, Ui, ViewportCommand, ViewportId, ViewportInfo, ViewportState};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+#[cfg(windows)]
 use windows::core::{HSTRING, w};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowAttributesExtMacOS;
+#[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
+#[cfg(windows)]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowId};
+
+#[cfg(windows)]
+pub type NativeWindow = HWND;
+#[cfg(not(windows))]
+pub type NativeWindow = ();
 
 use crate::gpu::Gpu;
 use crate::memory;
@@ -70,7 +84,7 @@ pub trait Screen {
     fn background(&self) -> Color32;
     fn wants_gpu(&self) -> bool;
     fn graphics_changed(&mut self, now: Graphics);
-    fn window_created(&mut self, window: HWND);
+    fn window_created(&mut self, window: NativeWindow);
     /// Pencerenin geçen seferki yeri ve boyu.
     fn placement(&self) -> Option<memory::Window>;
     fn window_moved(&mut self, window: memory::Window);
@@ -86,8 +100,10 @@ struct Repaint {
 pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> Result<(), String> {
     let event_loop = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
     let ctx = Context::default();
-    // SAFETY: yalnızca kullanıcının fare ayarını okuyor.
+    #[cfg(windows)]
     let double_click = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+    #[cfg(not(windows))]
+    let double_click = 0.5;
     ctx.options_mut(|options| {
         // egui'de Ctrl+Q hazır geliyor; pencere yanlışlıkla kapanmasın.
         options.quit_shortcuts.clear();
@@ -111,6 +127,7 @@ pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> R
         lively: None,
         gpu_failed: false,
         expected_redraw: false,
+        placement_dirty: false,
         placement: memory::Window { size: [0.0; 2], position: None, maximized: false },
         error: None,
     };
@@ -119,7 +136,11 @@ pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> R
 }
 
 enum Output {
-    Cpu(softbuffer::Surface<Rc<Window>, Rc<Window>>),
+    Cpu {
+        surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+        #[cfg(target_os = "macos")]
+        pixels: Vec<u32>,
+    },
     Gpu(Box<Gpu>),
 }
 
@@ -159,6 +180,8 @@ struct Shell<S> {
     gpu_failed: bool,
     /// Çizimi biz mi istedik, yoksa Windows mu (pencerenin üstü açıldı vb.)?
     expected_redraw: bool,
+    /// Pencere taşındı ya da boyu değiştiyse konum okunur (macOS'ta her karede `is_zoomed` pahalı).
+    placement_dirty: bool,
     /// Uygulamaya en son bildirilen yer ve boy.
     placement: memory::Window,
     error: Option<String>,
@@ -222,11 +245,24 @@ impl<S: Screen> Shell<S> {
             .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(min_width, min_height))
             .with_window_icon(self.options.icon.clone())
-            // Başlık çubuğunu kendimiz çiziyoruz; gölge ve kenara yapışma Windows'tan.
-            .with_decorations(false)
-            .with_undecorated_shadow(true)
             // İlk kare hazır olmadan gösterme, yoksa beyaz bir kutu yanıp söner.
             .with_visible(false);
+        #[cfg(windows)]
+        {
+            attributes = attributes
+                .with_decorations(false)
+                .with_undecorated_shadow(true);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS'ta şeffaf/gizli başlık çubuğu: doğal yuvarlak köşe, gölge ve kenardan boyutlandırma.
+            attributes = attributes
+                .with_decorations(true)
+                .with_title_hidden(true)
+                .with_titlebar_transparent(true)
+                .with_titlebar_buttons_hidden(true)
+                .with_fullsize_content_view(true);
+        }
         if let Some([x, y]) = self.placement.position {
             attributes = attributes.with_position(PhysicalPosition::new(x, y));
         }
@@ -248,8 +284,10 @@ impl<S: Screen> Shell<S> {
         let Some(open) = &mut self.open else { return Ok(()) };
         self.gpu_failed &= self.screen.wants_gpu();
         let gpu = self.screen.wants_gpu() && !self.gpu_failed;
-        if matches!((&open.output, gpu), (Some(Output::Gpu(_)), true) | (Some(Output::Cpu(_)), false))
-        {
+        if matches!(
+            (&open.output, gpu),
+            (Some(Output::Gpu(_)), true) | (Some(Output::Cpu { .. }), false)
+        ) {
             return Ok(());
         }
         open.output = None; // yenisi pencereyi devralmadan eskisi bırakmalı
@@ -277,7 +315,11 @@ impl<S: Screen> Shell<S> {
         }
         let context = softbuffer::Context::new(open.window.clone()).map_err(|e| e.to_string())?;
         let surface = softbuffer::Surface::new(&context, open.window.clone());
-        open.output = Some(Output::Cpu(surface.map_err(|e| e.to_string())?));
+        open.output = Some(Output::Cpu {
+            surface: surface.map_err(|e| e.to_string())?,
+            #[cfg(target_os = "macos")]
+            pixels: Vec::new(),
+        });
         Ok(())
     }
 
@@ -309,7 +351,9 @@ impl<S: Screen> Shell<S> {
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         self.draw(event_loop);
-        self.notice_placement();
+        if std::mem::take(&mut self.placement_dirty) {
+            self.notice_placement();
+        }
         match self.screen.wish() {
             Some(Wish::Show) => self.show(),
             Some(Wish::Quit) => event_loop.exit(),
@@ -339,6 +383,13 @@ impl<S: Screen> Shell<S> {
             open.window.set_minimized(false);
         }
         if open.visible {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                unsafe extern "C" {
+                    fn tini_macos_activate_app();
+                }
+                tini_macos_activate_app();
+            }
             open.window.focus_window();
         }
         self.schedule(Duration::ZERO);
@@ -400,35 +451,63 @@ impl<S: Screen> Shell<S> {
             if let Err(e) = painted {
                 // Sürücü güncellendi, kart uykuya geçti… Sonraki kareyi işlemci çizsin.
                 self.gpu_failed = true;
-                self.screen.graphics_changed(Graphics::Failed(e.message()));
+                self.screen.graphics_changed(Graphics::Failed(e.to_string()));
                 open.output = None;
                 self.ctx.request_repaint();
             }
-        } else if let Some(Output::Cpu(surface)) = &mut open.output {
+        } else if let Some(Output::Cpu { surface, #[cfg(target_os = "macos")] pixels }) = &mut open.output {
             if resized && let Err(e) = surface.resize(width, height) {
                 self.error = Some(e.to_string());
                 return event_loop.exit();
             }
-            let Ok(mut buffer) = surface.buffer_mut() else { return };
-            if buffer.age() != 1 {
-                self.renderer.forget(); // tamponda önceki kare yok
-            }
-            let damage = self.renderer.damage(size, scale, output.shapes);
-            if !damage.is_empty() {
-                let shapes = self.renderer.shapes_in(&damage);
-                let primitives = self.ctx.tessellate(shapes, scale);
-                let mut canvas = Canvas { pixels: &mut buffer, width: size.0 };
-                for area in &damage {
-                    self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
-                }
-                let changed = damage.iter().map(|area| softbuffer::Rect {
-                    x: area.x0 as u32,
-                    y: area.y0 as u32,
-                    width: NonZeroU32::new((area.x1 - area.x0) as u32).unwrap_or(width),
-                    height: NonZeroU32::new((area.y1 - area.y0) as u32).unwrap_or(height),
-                });
-                if buffer.present_with_damage(&changed.collect::<Vec<_>>()).is_err() {
+            #[cfg(target_os = "macos")]
+            {
+                let needed = size.0 * size.1;
+                if pixels.len() != needed {
+                    pixels.resize(needed, 0);
                     self.renderer.forget();
+                }
+                let damage = self.renderer.damage(size, scale, output.shapes);
+                if !damage.is_empty() {
+                    let shapes = self.renderer.shapes_in(&damage);
+                    let primitives = self.ctx.tessellate(shapes, scale);
+                    let mut canvas = Canvas { pixels, width: size.0 };
+                    for area in &damage {
+                        self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
+                    }
+                    if let Ok(mut buffer) = surface.buffer_mut() {
+                        if buffer.len() == pixels.len() {
+                            buffer.copy_from_slice(pixels);
+                            if buffer.present().is_err() {
+                                self.renderer.forget();
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let Ok(mut buffer) = surface.buffer_mut() else { return };
+                if buffer.age() != 1 {
+                    self.renderer.forget(); // tamponda önceki kare yok
+                }
+                let damage = self.renderer.damage(size, scale, output.shapes);
+                if !damage.is_empty() {
+                    let shapes = self.renderer.shapes_in(&damage);
+                    let primitives = self.ctx.tessellate(shapes, scale);
+                    let mut canvas = Canvas { pixels: &mut buffer, width: size.0 };
+                    for area in &damage {
+                        self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
+                    }
+                    let changed = damage.iter().map(|area| softbuffer::Rect {
+                        x: area.x0 as u32,
+                        y: area.y0 as u32,
+                        width: NonZeroU32::new((area.x1 - area.x0) as u32).unwrap_or(width),
+                        height: NonZeroU32::new((area.y1 - area.y0) as u32).unwrap_or(height),
+                    });
+                    if buffer.present_with_damage(&changed.collect::<Vec<_>>()).is_err() {
+                        self.renderer.forget();
+                    }
                 }
             }
         }
@@ -452,6 +531,30 @@ impl<S: Screen> Shell<S> {
         if commands.contains(&ViewportCommand::Close) {
             return self.close(event_loop);
         }
+        #[cfg(target_os = "macos")]
+        let commands: Vec<ViewportCommand> = {
+            let mut want_drag = false;
+            let rest = commands
+                .into_iter()
+                .filter(|cmd| {
+                    if matches!(cmd, ViewportCommand::StartDrag) {
+                        want_drag = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if want_drag {
+                unsafe {
+                    unsafe extern "C" {
+                        fn tini_macos_start_window_drag();
+                    }
+                    tini_macos_start_window_drag();
+                }
+            }
+            rest
+        };
         let mut ignored = Vec::new();
         egui_winit::process_viewport_commands(
             &self.ctx,
@@ -490,22 +593,35 @@ fn crosses(state: &ViewportState, to: Option<Pos2>) -> bool {
 
 /// Adresi kullanıcının tarayıcısında açar.
 pub fn browse(address: &str) {
-    let address = HSTRING::from(address);
-    // SAFETY: bütün yazılar çağrı bitene kadar yaşıyor. Açılamazsa yapacak bir şey yok.
-    unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
+    #[cfg(windows)]
+    {
+        let address = HSTRING::from(address);
+        // SAFETY: bütün yazılar çağrı bitene kadar yaşıyor. Açılamazsa yapacak bir şey yok.
+        unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(address).spawn();
+    }
 }
 
-fn native_window(window: &Window) -> Result<HWND, String> {
+#[cfg(windows)]
+fn native_window(window: &Window) -> Result<NativeWindow, String> {
     match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
         RawWindowHandle::Win32(handle) => Ok(HWND(handle.hwnd.get() as *mut _)),
         _ => Err("pencere tanınmadı".into()),
     }
 }
 
+#[cfg(not(windows))]
+fn native_window(_window: &Window) -> Result<NativeWindow, String> {
+    Ok(())
+}
+
 pub(crate) fn start_gpu(window: &Window, renderer: &Renderer) -> Result<Gpu, String> {
-    let mut gpu = Gpu::new(native_window(window)?).map_err(|e| e.message())?;
+    let mut gpu = Gpu::new(native_window(window)?).map_err(|e| e.to_string())?;
     for (id, image, smooth) in renderer.images() {
-        gpu.upload(id, image, smooth).map_err(|e| e.message())?;
+        gpu.upload(id, image, smooth).map_err(|e| e.to_string())?;
     }
     Ok(gpu)
 }
@@ -538,9 +654,13 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let WindowEvent::RedrawRequested = event {
-            if !std::mem::take(&mut self.expected_redraw) {
+            let expected = std::mem::take(&mut self.expected_redraw);
+            #[cfg(not(target_os = "macos"))]
+            if !expected {
                 self.renderer.forget();
             }
+            #[cfg(target_os = "macos")]
+            let _ = expected;
             return self.frame(event_loop);
         }
         let event = match event {
@@ -553,8 +673,12 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
         let response = open.input.on_window_event(&open.window, &event);
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
+            WindowEvent::Moved(_) => self.placement_dirty = true,
             // Kenardan çekerken içerik pencereyle birlikte büyüsün.
-            WindowEvent::Resized(_) => self.frame(event_loop),
+            WindowEvent::Resized(_) => {
+                self.placement_dirty = true;
+                self.frame(event_loop);
+            }
             WindowEvent::CursorMoved { .. } if response.repaint => {
                 let to = open.input.egui_input().events.iter().rev().find_map(|event| match event {
                     egui::Event::PointerMoved(to) => Some(*to),
