@@ -44,6 +44,8 @@ düğmesi gösterir. Kendin bakmak için: Ayarlar > Uygulama > Şarkı bulucu.
 
 ### Başka bir bilgisayara göndermek
 
+Hazır dosya: <https://github.com/resulaykan/tini-indir/releases/latest/download/Tini.exe>
+
 `powershell -ExecutionPolicy Bypass -File paketle.ps1` komutu `paket\Tini.exe` dosyasını üretir. O tek
 dosya yeter; kurulum yok, Visual C++ dosyaları içinde. Hesabın, ayarların ve dinleme geçmişin exe'de
 değil `%LOCALAPPDATA%\Tini` klasöründe durduğu için onlar gitmez.
