@@ -20,6 +20,8 @@ use std::thread;
 use std::time::Duration;
 
 use winit::application::ApplicationHandler;
+#[cfg(target_os = "macos")]
+use winit::dpi::LogicalPosition;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
@@ -44,6 +46,11 @@ const START_INTERACTIVE: &str = "https://accounts.google.com/ServiceLogin?ltmpl=
 
 #[cfg(target_os = "macos")]
 const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn tini_macos_add_edit_menu();
+}
 
 /// Sessiz yenileme bundan uzun sürerse vazgeçilir…
 const PATIENCE: Duration = Duration::from_secs(25);
@@ -215,9 +222,19 @@ impl Login {
             });
         #[cfg(target_os = "macos")]
         let builder = builder.with_user_agent(SAFARI_UA);
-        let webview = builder
-            .build(&window)
-            .map_err(|e| e.to_string())?;
+        // macOS'ta `build` pencerenin içeriğini kendi görünümüyle değiştiriyor. winit orada hâlâ
+        // kendi görünümünü sandığı için, pencere odağı kaybettiği anda süreç çöküyordu.
+        #[cfg(target_os = "macos")]
+        let webview = builder.build_as_child(&window);
+        #[cfg(not(target_os = "macos"))]
+        let webview = builder.build(&window);
+        let webview = webview.map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        if !self.quiet {
+            let _ = webview.focus(); // klavye doğrudan sayfaya yazsın
+            // SAFETY: olay döngüsünün içindeyiz, yani ana thread'deyiz; menü yalnızca oradan değişir.
+            unsafe { tini_macos_add_edit_menu() };
+        }
         self.webview = Some(webview);
         self.window = Some(window);
         Ok(())
@@ -282,8 +299,17 @@ impl ApplicationHandler<Signal> for Login {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if matches!(event, WindowEvent::CloseRequested) {
-            event_loop.exit();
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            // Alt görünüm pencereyle birlikte kendiliğinden büyümüyor.
+            #[cfg(target_os = "macos")]
+            WindowEvent::Resized(size) => {
+                if let Some(webview) = &self.webview {
+                    let position = LogicalPosition::new(0.0, 0.0).into();
+                    let _ = webview.set_bounds(wry::Rect { position, size: size.into() });
+                }
+            }
+            _ => {}
         }
     }
 }

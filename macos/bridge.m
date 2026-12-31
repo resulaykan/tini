@@ -286,6 +286,26 @@ void tini_macos_activate_app(void) {
     });
 }
 
+// Kes/kopyala/yapıştır kısayolları macOS'ta menüden geçiyor; bu menü yoksa giriş sayfasında çalışmıyorlar.
+void tini_macos_add_edit_menu(void) {
+    NSMenu *bar = [NSApp mainMenu];
+    if (!bar) {
+        bar = [[NSMenu alloc] initWithTitle:@""];
+        [NSApp setMainMenu:bar];
+    }
+    NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Düzen"];
+    [edit addItemWithTitle:@"Geri Al" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItemWithTitle:@"Yinele" action:@selector(redo:) keyEquivalent:@"Z"];
+    [edit addItem:[NSMenuItem separatorItem]];
+    [edit addItemWithTitle:@"Kes" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Kopyala" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Yapıştır" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Tümünü Seç" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Düzen" action:nil keyEquivalent:@""];
+    item.submenu = edit;
+    [bar addItem:item];
+}
+
 void tini_macos_start_window_drag(void) {
     NSWindow *win = [NSApp keyWindow];
     if (!win) win = [NSApp mainWindow];
