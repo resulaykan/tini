@@ -280,8 +280,6 @@ enum Msg {
     Player(u64, Event),
     #[cfg(target_os = "macos")]
     Video(String, Result<crate::video::ResolvedVideo, String>),
-    #[cfg(target_os = "macos")]
-    VideoChecked(String, Result<crate::video::ResolvedVideo, String>),
 }
 
 /// Mesajı gönderir ve uyuyan arayüzü uyandırır.
@@ -444,9 +442,8 @@ pub struct App {
     #[cfg(target_os = "macos")]
     pub(crate) video_state: Lazy<crate::video::ResolvedVideo>,
     #[cfg(target_os = "macos")]
-    pub(crate) video_availability: crate::video::Availability,
-    #[cfg(target_os = "macos")]
-    video_prefetched: Option<crate::video::ResolvedVideo>,
+    /// Çalan şarkının klibi arandı ve bulunamadı.
+    pub(crate) video_missing: bool,
     #[cfg(target_os = "macos")]
     pub(crate) video_player: crate::video::VideoPlayer,
     #[cfg(target_os = "macos")]
@@ -597,9 +594,7 @@ impl App {
             #[cfg(target_os = "macos")]
             video_state: Lazy::NotAsked,
             #[cfg(target_os = "macos")]
-            video_availability: crate::video::Availability::Unknown,
-            #[cfg(target_os = "macos")]
-            video_prefetched: None,
+            video_missing: false,
             #[cfg(target_os = "macos")]
             video_player: crate::video::VideoPlayer::default(),
             #[cfg(target_os = "macos")]
@@ -840,11 +835,8 @@ impl App {
                 }
                 self.load_tab();
                 #[cfg(target_os = "macos")]
-                if self.player_page {
-                    self.check_video_availability();
-                    if self.video_mode {
-                        self.load_video();
-                    }
+                if self.player_page && self.video_mode {
+                    self.load_video();
                 }
             }
             Action::Tab(tab) => {
@@ -987,11 +979,8 @@ impl App {
                 self.extras = Some(extras);
                 self.load_tab();
                 #[cfg(target_os = "macos")]
-                if self.player_page {
-                    self.check_video_availability();
-                    if self.video_mode {
-                        self.load_video();
-                    }
+                if self.player_page && self.video_mode {
+                    self.load_video();
                 }
             }
             Msg::Tuned(id, outcome) if self.is_current(&id) => match outcome {
@@ -1162,11 +1151,7 @@ impl App {
                 self.receive_video(outcome);
             }
             #[cfg(target_os = "macos")]
-            Msg::VideoChecked(id, outcome) if self.is_current(&id) => {
-                self.receive_video_check(outcome);
-            }
-            #[cfg(target_os = "macos")]
-            Msg::Video(..) | Msg::VideoChecked(..) => {}
+            Msg::Video(..) => {}
         }
     }
 
@@ -1772,75 +1757,15 @@ impl App {
     fn reset_video(&mut self) {
         self.video_player.stop();
         self.video_state = Lazy::NotAsked;
-        self.video_availability = crate::video::Availability::Unknown;
-        self.video_prefetched = None;
+        self.video_missing = false;
         self.video_clip_id = None;
         self.video_clip_seconds = None;
         self.video_rect = None;
     }
 
     #[cfg(target_os = "macos")]
-    fn check_video_availability(&mut self) {
-        use crate::video::Availability;
-        if self.video_availability != Availability::Unknown {
-            return;
-        }
-        let Some(track) = self.current_track().cloned() else { return };
-        if track.video_id.is_some() || track.is_video {
-            self.video_availability = Availability::Available;
-            return;
-        }
-        // `extras` henüz gelmediyse önce onun `counterpart` / `is_video` bilgisini bekle.
-        if self.extras.is_none() && self.phase != Phase::Idle {
-            return;
-        }
-        self.video_availability = Availability::Checking;
-        let id = track.id.clone();
-        let client = self.client.clone();
-        self.outbox.run(move || Msg::VideoChecked(id, crate::video::resolve(&client, &track)));
-    }
-
-    #[cfg(target_os = "macos")]
-    fn receive_video_check(&mut self, outcome: Result<crate::video::ResolvedVideo, String>) {
-        use crate::video::Availability;
-        match outcome {
-            Ok(resolved) => {
-                self.video_availability = Availability::Available;
-                if self.video_mode && matches!(self.video_state, Lazy::NotAsked | Lazy::Loading) {
-                    self.receive_video(Ok(resolved));
-                } else {
-                    self.video_prefetched = Some(resolved);
-                }
-            }
-            Err(_) => {
-                self.video_availability = Availability::Unavailable;
-                self.video_prefetched = None;
-                if self.video_mode {
-                    self.video_mode = false;
-                    self.video_theater = false;
-                    self.video_player.stop();
-                    self.video_state = Lazy::NotAsked;
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
     fn load_video(&mut self) {
         if !self.video_mode || !self.player_page || !matches!(self.video_state, Lazy::NotAsked) {
-            return;
-        }
-        if self.video_availability == crate::video::Availability::Unavailable {
-            self.video_mode = false;
-            self.video_theater = false;
-            return;
-        }
-        if let Some(prefetched) = self.video_prefetched.take() {
-            self.receive_video(Ok(prefetched));
-            return;
-        }
-        if self.video_availability == crate::video::Availability::Checking {
-            self.video_state = Lazy::Loading;
             return;
         }
         let Some(track) = self.current_track().cloned() else { return };
@@ -1855,7 +1780,7 @@ impl App {
         if self.video_mode == on {
             return;
         }
-        if on && self.video_availability != crate::video::Availability::Available {
+        if on && self.video_missing {
             return;
         }
         self.video_mode = on;
@@ -1885,7 +1810,6 @@ impl App {
     fn receive_video(&mut self, outcome: Result<crate::video::ResolvedVideo, String>) {
         match outcome {
             Ok(resolved) => {
-                self.video_availability = crate::video::Availability::Available;
                 let pos = self.position();
                 let start = match resolved.seconds {
                     Some(s) if pos >= f64::from(s) - 2.0 => 0.0,
@@ -1905,11 +1829,12 @@ impl App {
                 self.video_state = Lazy::Ready(resolved);
             }
             Err(e) if e == crate::video::NO_VIDEO => {
-                self.video_availability = crate::video::Availability::Unavailable;
+                self.video_missing = true;
                 self.video_mode = false;
                 self.video_theater = false;
                 self.video_player.stop();
                 self.video_state = Lazy::NotAsked;
+                self.say(crate::video::NO_VIDEO);
             }
             Err(e) => self.video_state = Lazy::Missing(e),
         }
@@ -1968,10 +1893,6 @@ impl App {
         self.current = Some(index);
         self.scrub = None;
         (self.resume_at, self.continues) = (None, false);
-        #[cfg(target_os = "macos")]
-        if self.player_page {
-            self.check_video_availability();
-        }
     }
 
     /// Bu adresten çalıyoruz.
@@ -2501,5 +2422,27 @@ mod tests {
         };
         complete(&mut track, &full);
         assert_eq!(track, Track { artist: "Daft Punk".into(), ..full });
+    }
+
+    /// Klibi olmayan şarkıda kapağa dönülür ve düğme kapanır; bağlantı hatası böyle sayılmaz.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_missing_clip_locks_the_video_button() {
+        let mut app = App::new(&egui::Context::default(), String::new());
+        let song = |id: &str| Track { id: id.into(), ..Track::default() };
+        app.queue = vec![song("a"), song("b")];
+        app.point_at(0);
+        app.player_page = true;
+        app.video_mode = true;
+        app.receive_video(Err("bağlantı koptu".into()));
+        assert!(app.video_mode && !app.video_missing && matches!(app.video_state, Lazy::Missing(_)));
+
+        app.receive_video(Err(crate::video::NO_VIDEO.into()));
+        assert!(!app.video_mode && app.video_missing);
+        app.set_video_mode(true);
+        assert!(!app.video_mode, "olmayan klip yeniden aranıyor");
+
+        app.point_at(1);
+        assert!(!app.video_missing, "yeni şarkıya da yok dendi");
     }
 }

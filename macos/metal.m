@@ -245,10 +245,14 @@ void tini_macos_metal_free(void *raw) {
     if (!raw) return;
     @autoreleasepool {
         TiniMetalContext *ctx = CFBridgingRelease(raw);
-        // Uçuşta komut varsa güvenle bitsin.
-        for (int i = 0; i < TINI_METAL_SLOTS; i++) {
-            dispatch_semaphore_wait(ctx.inFlight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)));
+        // Uçuşta komut varsa güvenle bitsin. Aldıklarımızı geri veriyoruz: sayacı eksik kalan bir
+        // semafor silinirken macOS uygulamayı çökertiyor.
+        int held = 0;
+        while (held < TINI_METAL_SLOTS
+               && dispatch_semaphore_wait(ctx.inFlight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC))) == 0) {
+            held++;
         }
+        while (held-- > 0) dispatch_semaphore_signal(ctx.inFlight);
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         [ctx.layer removeFromSuperlayer];
@@ -336,6 +340,7 @@ void tini_macos_metal_texture_free(void *raw, uint64_t tex_id) {
     }
 }
 
+// 0: çizildi, 1: ekran kartı yetişemedi ve kare atlandı, -1: hata.
 int32_t tini_macos_metal_paint(void *raw,
                                float bg_r, float bg_g, float bg_b, float bg_a,
                                float screen_w, float screen_h,
@@ -349,13 +354,13 @@ int32_t tini_macos_metal_paint(void *raw,
         [ctx syncLayerGeometry];
 
         if (dispatch_semaphore_wait(ctx.inFlight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC))) != 0) {
-            return 0;
+            return 1;
         }
 
         id<CAMetalDrawable> drawable = [ctx.layer nextDrawable];
         if (!drawable) {
             dispatch_semaphore_signal(ctx.inFlight);
-            return 0;
+            return 1;
         }
 
         NSUInteger slot = ctx.slot;

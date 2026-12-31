@@ -210,10 +210,7 @@ impl App {
         ];
         actions.extend(simple.into_iter().filter(|(key, _)| pressed(*key)).map(|(_, action)| action));
         #[cfg(target_os = "macos")]
-        if self.player_page
-            && pressed(Key::V)
-            && (self.video_mode || self.video_availability == crate::video::Availability::Available)
-        {
+        if self.player_page && pressed(Key::V) {
             actions.push(Action::VideoMode(!self.video_mode));
         }
         if pressed(Key::R) {

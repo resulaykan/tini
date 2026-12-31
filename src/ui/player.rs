@@ -383,7 +383,8 @@ impl App {
         }
         ui.painter().add(Shape::mesh(mesh));
         if moving || sound.is_some() {
-            let step = if matches!(self.graphics, crate::shell::Graphics::Gpu(_)) { 16 } else { 33 };
+            let gpu = cfg!(target_os = "macos") && matches!(self.graphics, crate::shell::Graphics::Gpu(_));
+            let step = if gpu { 16 } else { 33 };
             ui.ctx().request_repaint_after(Duration::from_millis(step));
         }
     }
@@ -426,7 +427,7 @@ impl App {
                 pos2(center_x, bar_y),
                 self.video_mode,
                 self.video_theater,
-                self.video_availability,
+                self.video_missing,
                 actions,
             );
         }
@@ -797,10 +798,9 @@ fn video_mode_bar(
     center: Pos2,
     video_mode: bool,
     theater: bool,
-    availability: crate::video::Availability,
+    missing: bool,
     actions: &mut Vec<Action>,
 ) {
-    use crate::video::Availability;
     let c = colors();
     const PILL_W: f32 = 156.0;
     const PILL_H: f32 = 32.0;
@@ -813,11 +813,10 @@ fn video_mode_bar(
         StrokeKind::Inside,
     );
 
-    let video_enabled = availability == Availability::Available || video_mode;
     let (left, right) = pill.shrink(2.0).split_left_right_at_x(pill.center().x);
     for (rect, label, is_video) in [(left, "Şarkı", false), (right, "Video", true)] {
         let active = video_mode == is_video;
-        let enabled = !is_video || video_enabled;
+        let enabled = !is_video || !missing;
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let resp = ui.interact(rect, ui.scope_id().with(("vmode", is_video)), sense);
         if active {
@@ -835,11 +834,7 @@ fn video_mode_bar(
         };
         ui.painter().text(rect.center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, label, font, color);
         if !enabled {
-            let hint = match availability {
-                Availability::Checking | Availability::Unknown => "Video kontrol ediliyor…",
-                _ => "Bu şarkının videosu yok",
-            };
-            resp.on_hover_text(hint);
+            resp.on_hover_text(crate::video::NO_VIDEO);
         } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
             actions.push(Action::VideoMode(is_video));
         }

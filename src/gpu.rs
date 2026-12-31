@@ -654,6 +654,7 @@ mod metal {
         raw: NonNull<c_void>,
         size: (u32, u32),
         textures: HashSet<u64>,
+        missed: bool,
         pub name: String,
     }
 
@@ -676,7 +677,7 @@ mod metal {
                 return Err(if err.is_empty() { "Metal başlatılamadı".into() } else { err });
             };
             let name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }.to_string_lossy().trim().to_owned();
-            Ok(Self { raw, size: (0, 0), textures: HashSet::new(), name })
+            Ok(Self { raw, size: (0, 0), textures: HashSet::new(), missed: false, name })
         }
 
         pub fn upload(&mut self, id: TextureId, image: &ColorImage, smooth: bool) -> Result<(), String> {
@@ -830,10 +831,16 @@ mod metal {
                     draws.len(),
                 )
             };
-            if ok != 0 {
+            if ok < 0 {
                 return Err("Metal çizimi başarısız oldu".into());
             }
+            self.missed = ok > 0;
             Ok(())
+        }
+
+        /// Son kare ekrana çıkmadı mı? Çıkmadıysa içindeki değişiklikler yeniden çizilmeli.
+        pub fn take_missed(&mut self) -> bool {
+            std::mem::take(&mut self.missed)
         }
     }
 

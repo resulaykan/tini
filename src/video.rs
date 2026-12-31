@@ -41,16 +41,7 @@ pub enum Status {
     Failed,
 }
 
-/// Çalan şarkının videosu olup olmadığı.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Availability {
-    #[default]
-    Unknown,
-    Checking,
-    Available,
-    Unavailable,
-}
-
+/// Klip gerçekten yok. İnternet kesintisi gibi sorunlar kendi mesajıyla dönüyor ki yeniden denenebilsin.
 pub const NO_VIDEO: &str = "Bu şarkının videosu yok";
 
 unsafe extern "C" {
@@ -178,50 +169,47 @@ impl Drop for VideoPlayer {
 /// 1. YouTube Music `counterpart` (resmi klip karşılığı) varsa doğrudan onu çözer.
 /// 2. Şarkının kendi akışı zaten geniş ekran video (klip/canlı/UGC) ise sesi hiç bölmeden
 ///    doğrudan onu kullanır.
-/// 3. Şarkı yalnızca kare kapaklı ses (ATV) ise YouTube Music Videolar'da resmi klibini arar;
-///    bulamazsa şarkının kendi akışına düşer.
+/// 3. Şarkı yalnızca kare kapaklı ses (ATV) ise YouTube Music Videolar'da resmi klibini arar.
+///
+/// Hiçbiri yoksa `NO_VIDEO`; arada bakılamayan olduysa onun hatası döner.
 pub fn resolve(client: &Client, track: &Track) -> Result<ResolvedVideo, String> {
-    if let Some(counterpart) = track.video_id.as_deref().filter(|id| *id != track.id)
-        && let Ok(stream) = resolve_id(client, counterpart)
-        && stream.is_widescreen()
-    {
-        return Ok(ResolvedVideo {
-            video_id: counterpart.to_owned(),
-            url: stream.url,
-            user_agent: USER_AGENT.into(),
-            switched: true,
-            seconds: stream.seconds,
-        });
-    }
+    let mut trouble = None;
+    let mut look = |id: &str| match resolve_id(client, id) {
+        Ok(stream) => Some(stream).filter(StreamCandidate::is_widescreen),
+        Err(e) => {
+            if e != NO_VIDEO {
+                trouble.get_or_insert(e);
+            }
+            None
+        }
+    };
+    let resolved = |id: &str, stream: StreamCandidate, seconds: Option<u32>| ResolvedVideo {
+        video_id: id.to_owned(),
+        url: stream.url,
+        user_agent: USER_AGENT.into(),
+        switched: id != track.id,
+        seconds: stream.seconds.or(seconds),
+    };
 
-    if let Ok(stream) = resolve_id(client, &track.id)
-        && stream.is_widescreen()
+    // Kendisi klip olan parçanın karşılığı kare kapaklı sesi oluyor; ona bakmaya gerek yok.
+    if let Some(counterpart) = track.video_id.as_deref().filter(|id| *id != track.id && !track.is_video)
+        && let Some(stream) = look(counterpart)
     {
-        return Ok(ResolvedVideo {
-            video_id: track.id.clone(),
-            url: stream.url,
-            user_agent: USER_AGENT.into(),
-            switched: false,
-            seconds: stream.seconds,
-        });
+        return Ok(resolved(counterpart, stream, None));
     }
-
-    // Şarkı kare kapaklı ses (ATV) ise YouTube Music Videolar'da resmi müzik videosunu ara.
-    if let Some(found) = search_clip(client, track)
-        && found.id != track.id
-        && let Ok(stream) = resolve_id(client, &found.id)
-        && stream.is_widescreen()
-    {
-        return Ok(ResolvedVideo {
-            video_id: found.id,
-            url: stream.url,
-            user_agent: USER_AGENT.into(),
-            switched: true,
-            seconds: stream.seconds.or(found.seconds),
-        });
+    if let Some(stream) = look(&track.id) {
+        return Ok(resolved(&track.id, stream, None));
     }
-
-    Err(NO_VIDEO.into())
+    match search_clip(client, track) {
+        Ok(Some(found)) if found.id != track.id => {
+            if let Some(stream) = look(&found.id) {
+                return Ok(resolved(&found.id, stream, found.seconds));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => trouble = trouble.or(Some(e)),
+    }
+    Err(trouble.unwrap_or_else(|| NO_VIDEO.into()))
 }
 
 struct StreamCandidate {
@@ -263,7 +251,7 @@ fn resolve_guest_hls(client: &Client, video_id: &str) -> Result<StreamCandidate,
     let hls = page
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
-        .ok_or_else(|| "Bu parça için video akışı bulunamadı".to_owned())?;
+        .ok_or(NO_VIDEO)?;
 
     // Master HLS manifestini indirip 1080p'ye kadar en net H.264 (avc1) çeşidini seç.
     let best = fetch_m3u8(&client.agent, hls)
@@ -392,17 +380,17 @@ fn parse_u64_attr(attrs: &str, key: &str) -> Option<u64> {
 }
 
 /// Şarkı adı + sanatçıyla YouTube Music Videolar sekmesinde resmi klibi arar.
-fn search_clip(client: &Client, track: &Track) -> Option<Track> {
+fn search_clip(client: &Client, track: &Track) -> Result<Option<Track>, String> {
     let query = format!("{} {}", track.artist, track.title);
     let query = query.trim();
     if query.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let feed = client.search(query, Kind::Videos).ok()?;
+    let feed = client.search(query, Kind::Videos).map_err(|e| e.to_string())?;
     let candidates = video_candidates(&feed);
     let title_words = significant_words(&track.title);
     let artist_words = significant_words(&track.artist);
-    candidates.into_iter().find(|cand| {
+    let found = candidates.into_iter().find(|cand| {
         let cand_title = cand.title.to_lowercase();
         let cand_artist = cand.artist.to_lowercase();
         if cand_artist.contains(" - topic") || cand_title.contains("official audio") {
@@ -413,7 +401,8 @@ fn search_clip(client: &Client, track: &Track) -> Option<Track> {
         let artist_ok = artist_words.is_empty()
             || artist_words.iter().any(|w| cand_artist.contains(w) || cand_title.contains(w));
         title_ok && artist_ok
-    })
+    });
+    Ok(found)
 }
 
 fn video_candidates(feed: &Feed) -> Vec<Track> {
@@ -479,5 +468,26 @@ https://example.com/720.m3u8
 ";
         let picked = pick_best_hls_variant(m3u8).unwrap();
         assert_eq!(picked.url, "https://example.com/720.m3u8");
+    }
+
+    /// Klibi olan bulunmalı, olmayan "yok" demeli; ikisi de bağlantı hatasıyla karışmamalı.
+    #[test]
+    #[ignore = "internet ister"]
+    fn clips_are_told_apart() {
+        let login = std::sync::Arc::new(crate::login::Keeper::new(None));
+        let client = Client::new(crate::http_agent(), login.clone(), true);
+        let feed = client.search("Kenan Doğulu Ara Beni Lütfen", Kind::Songs).unwrap();
+        let song = video_candidates(&feed).into_iter().next().unwrap();
+        let clip = resolve(&client, &song).unwrap();
+        println!("{} - {}: {} ({:?} sn)", song.artist, song.title, clip.video_id, clip.seconds);
+        // Aynı ses, ama adı hiçbir klibe uymuyor.
+        let unknown = Track { title: "qzxjwv".into(), artist: "wvqkzj".into(), video_id: None, is_video: false, ..song };
+        assert_eq!(resolve(&client, &unknown).err().as_deref(), Some(NO_VIDEO));
+
+        let nowhere = ureq::Proxy::new("http://127.0.0.1:9").unwrap();
+        let offline: ureq::Agent = ureq::Agent::config_builder().proxy(Some(nowhere)).build().into();
+        let error = resolve(&Client::new(offline, login, true), &unknown).err().unwrap();
+        println!("internet yokken: {error}");
+        assert_ne!(error, NO_VIDEO);
     }
 }

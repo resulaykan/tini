@@ -337,7 +337,8 @@ impl<S: Screen> Shell<S> {
 
     fn schedule(&mut self, after: Duration) {
         let Some(at) = Instant::now().checked_add(after) else { return };
-        let gpu = self.open.as_ref().is_some_and(|o| matches!(o.output, Some(Output::Gpu(_))));
+        let gpu = cfg!(target_os = "macos")
+            && self.open.as_ref().is_some_and(|o| matches!(o.output, Some(Output::Gpu(_))));
         let lively = gpu || self.lively.is_some_and(|since| since.elapsed() < LIVELY);
         let pace = if lively { self.pace } else { self.pace.max(FRAME) };
         let at = at.max(self.last_frame + pace);
@@ -349,7 +350,7 @@ impl<S: Screen> Shell<S> {
         let Some(open) = self.open.as_ref().filter(|open| open.visible && !open.is_away()) else {
             return;
         };
-        if matches!(open.output, Some(Output::Gpu(_))) {
+        if cfg!(target_os = "macos") && matches!(open.output, Some(Output::Gpu(_))) {
             self.pace = monitor_pace(&open.window);
         }
         let mut now = self.placement;
@@ -468,6 +469,14 @@ impl<S: Screen> Shell<S> {
                 gpu.paint(&damage, background, scale, &primitives)
             });
             gpu.free_textures(&output.textures_delta);
+            #[cfg(target_os = "macos")]
+            if gpu.take_missed() {
+                self.renderer.forget();
+                // Örtülü pencerede denemenin anlamı yok; açılınca zaten yeniden çiziliyor.
+                if !open.covered {
+                    self.ctx.request_repaint_after(FRAME);
+                }
+            }
             if let Err(e) = painted {
                 // Sürücü güncellendi, kart uykuya geçti… Sonraki kareyi işlemci çizsin.
                 self.gpu_failed = true;
