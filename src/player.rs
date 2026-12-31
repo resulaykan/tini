@@ -1160,7 +1160,7 @@ mod tests {
     fn crossfades_between_real_songs() {
         let agent = crate::http_agent();
         let login = Arc::new(crate::login::Keeper::new(None));
-        let client = crate::api::Client { agent: agent.clone(), login, high_quality: true };
+        let client = crate::api::Client::new(agent.clone(), login, true);
         let find = |id: &str| {
             crate::resolver::resolve(id, &client, crate::resolver::Source::Anonymous).unwrap()
         };
@@ -1221,7 +1221,7 @@ mod tests {
     fn shape_changes_while_playing() {
         let agent = crate::http_agent();
         let login = Arc::new(crate::login::Keeper::new(None));
-        let client = crate::api::Client { agent: agent.clone(), login, high_quality: true };
+        let client = crate::api::Client::new(agent.clone(), login, true);
         let find = |id: &str| {
             crate::resolver::resolve(id, &client, crate::resolver::Source::Anonymous).unwrap()
         };
@@ -1288,7 +1288,7 @@ mod tests {
         use crate::resolver::{Source, resolve};
         let agent = crate::http_agent();
         let login = Arc::new(crate::login::Keeper::new(crate::session::Session::load()));
-        let client = crate::api::Client { agent: agent.clone(), login, high_quality: true };
+        let client = crate::api::Client::new(agent.clone(), login, true);
         crate::solver::prepare(&agent);
         let (tx, rx) = mpsc::channel();
         let mut player = Player::new(agent, move |_, event| tx.send(event).unwrap());
@@ -1329,7 +1329,7 @@ mod tests {
         println!("{} çıkış: {:?}", all.len(), all.iter().map(|s| &s.name).collect::<Vec<_>>());
         assert!(!all.is_empty());
         let login = Arc::new(crate::login::Keeper::new(None));
-        let client = crate::api::Client { agent: crate::http_agent(), login, high_quality: true };
+        let client = crate::api::Client::new(crate::http_agent(), login, true);
         let source = crate::resolver::Source::Anonymous;
         let info = crate::resolver::resolve("4D7u5KF7SP8", &client, source).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1362,7 +1362,7 @@ mod tests {
     fn plays_a_real_song() {
         let agent = crate::http_agent();
         let login = Arc::new(crate::login::Keeper::new(None));
-        let client = crate::api::Client { agent, login, high_quality: true };
+        let client = crate::api::Client::new(agent, login, true);
         let source = crate::resolver::Source::Anonymous;
         let info = crate::resolver::resolve("4D7u5KF7SP8", &client, source).unwrap();
         let (tx, rx) = mpsc::channel();

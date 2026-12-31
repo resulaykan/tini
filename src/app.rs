@@ -22,6 +22,7 @@ use crate::covers::{Covers, Key, Picture};
 use crate::discord::{self, Discord};
 use crate::equalizer::{self, Gains};
 use crate::feed::{Feed, Items, Link, Shelf, Target};
+use crate::links;
 use crate::login::{self, Keeper};
 use crate::lyrics::Lyrics;
 use crate::media::{Button, MediaKeys};
@@ -41,6 +42,7 @@ use crate::{autostart, fonts, mixes, solver, theme, ui};
 mod library;
 mod listening;
 mod mending;
+mod renewing;
 mod route;
 mod waking;
 
@@ -49,6 +51,8 @@ use library::{Undo, move_item};
 use listening::Listening;
 use mending::Mending;
 pub(crate) use mending::Repair;
+pub(crate) use renewing::Renewal;
+use renewing::Renewing;
 use route::Route;
 use waking::Waking;
 pub use listening::{SLEEP_MINUTES, Sleep, StatsPage};
@@ -189,6 +193,9 @@ pub enum Action {
     /// yt-dlp'nin yenisi varsa kur, bilinmiyorsa bak.
     Update,
     HideRepair,
+    /// Tını'nın yeni sürümü: hazırsa yeniden başlat, değilse ara.
+    Renew,
+    HideRenewal,
     /// Sözlerin Türkçesini göster ya da gizle.
     Translate,
     /// Sabah bununla uyandır.
@@ -201,8 +208,6 @@ pub enum Action {
     ClearStats,
     /// Ekolayzırın bandı sürükleniyor; ayar dosyası her adımda yazılmasın.
     Equalizer(Gains),
-    /// Tarayıcıda aç.
-    Browse(&'static str),
     SignIn,
     SignOut,
     /// Kullanıcı buna tıklayacak gibi duruyor; adresini şimdiden buldur.
@@ -252,6 +257,11 @@ enum Msg {
     /// Şarkı, aramaya hangi yoldan başlandığı ve sonucu.
     Resolved(String, Source, Result<StreamInfo, String>),
     Release { trouble: bool, version: Option<String>, release: Result<Release, String> },
+    LookForVersion,
+    /// Kullanıcı mı sordu ve bulunan yeni sürüm.
+    Version(bool, Result<Option<Release>, String>),
+    /// Yeni sürüm yerine kondu.
+    Renewed(Result<String, String>),
     Repaired(Result<String, String>),
     /// Şarkı açmak için gereken bu programlar bilgisayarda yok.
     Missing(Vec<Tool>),
@@ -330,8 +340,31 @@ pub enum Body {
 #[derive(Default)]
 pub struct Suggestions {
     pub list: Vec<Suggestion>,
+    /// Listenin ait olduğu yazı.
+    list_for: String,
     asked: Option<String>,
     waiting: Option<String>,
+    /// Enter'a basılmış bağlantı; içinde ne olduğu öğrenilince açılacak.
+    opening: Option<String>,
+}
+
+impl Suggestions {
+    /// Yapıştırılan bağlantıya bakılıyor mu?
+    pub fn is_reading_link(&self) -> bool {
+        self.opening.is_some() || self.asked.as_deref().is_some_and(links::is_link)
+    }
+}
+
+impl From<&Suggestion> for Action {
+    fn from(suggestion: &Suggestion) -> Self {
+        match suggestion {
+            Suggestion::Query { text, .. } => Self::SearchFor(text.clone()),
+            Suggestion::Card(card) => match &card.target {
+                Target::Song(track) => Self::Play(track.clone()),
+                target => Self::Open(target.clone()),
+            },
+        }
+    }
 }
 
 /// Listenin sayfalarını indiren thread, bunun bir kopyası durduğu sürece devam eder.
@@ -456,6 +489,7 @@ pub struct App {
     pub(crate) sleep: Option<Sleep>,
     waking: Waking,
     pub(crate) mending: Mending,
+    pub(crate) renewing: Renewing,
     route: Route,
     pub(crate) autostart: bool,
 }
@@ -468,12 +502,14 @@ impl App {
         let (tx, inbox) = mpsc::channel();
         let outbox = Outbox { tx, ctx: ctx.clone() };
         let agent = crate::http_agent();
+        let login = Arc::new(Keeper::new(Session::load()));
+        let signed_in = login.current().is_some();
         let for_solver = agent.clone();
         outbox.run(move || {
             let data = session::data_dir();
             repair::tidy(&data);
             let missing = repair::missing(&data);
-            if !missing.is_empty() {
+            if !signed_in || !missing.is_empty() {
                 return Msg::Missing(missing);
             }
             solver::prepare(&for_solver);
@@ -482,8 +518,6 @@ impl App {
         let saved = settings.clone();
         autostart::follow_program();
         let (memory, queue, place) = Memory::open(session::data_dir());
-        let login = Arc::new(Keeper::new(Session::load()));
-        let signed_in = login.current().is_some();
         let account = if signed_in { Account::SignedIn } else { Account::SignedOut };
 
         let to_ui = outbox.clone();
@@ -517,7 +551,7 @@ impl App {
             kbps: None,
             has_high: None,
             premium: None,
-            client: Client { agent, login, high_quality: settings.high_quality },
+            client: Client::new(agent, login, settings.high_quality),
             volume_before_mute: if settings.volume > 0.0 { settings.volume } else { 0.5 },
             settings,
             speakers: Vec::new(),
@@ -568,9 +602,11 @@ impl App {
             sleep: None,
             waking: Waking::default(),
             mending: Mending::default(),
+            renewing: Renewing::default(),
             route: Route::default(),
             autostart: autostart::is_on(),
         };
+        renewing::keep_looking(app.outbox.clone());
         app.restore(queue, place);
         app.open_feed(Link::new(Section::Home.id()));
         app.search();
@@ -772,6 +808,8 @@ impl App {
             Action::Sleep(sleep) => self.set_sleep(sleep),
             Action::Update => self.update(),
             Action::HideRepair => self.mending.notice = false,
+            Action::Renew => self.renew(),
+            Action::HideRenewal => self.renewing.notice = false,
             Action::Translate => self.toggle_translation(),
             Action::WakeWith(wake) => self.wake_with(wake),
             Action::AnswerAlarm { snooze } => self.answer_alarm(snooze),
@@ -782,7 +820,6 @@ impl App {
                 (self.settings.equalizer, self.settings.bands) = (true, gains);
                 self.player.set_equalizer(&gains);
             }
-            Action::Browse(address) => crate::shell::browse(address),
             Action::SignIn => self.sign_in(),
             Action::SignOut => self.sign_out(),
             Action::Hint(id) => self.hint(id),
@@ -809,9 +846,19 @@ impl App {
             }
             Msg::Suggested(text, outcome) => {
                 self.suggestions.asked = None;
+                let opening = self.suggestions.opening.take_if(|link| *link == text).is_some();
                 // Kutu boşaltıldıysa ya da yazı değiştiyse eskisi görünmesin.
                 if text == self.query.trim() {
-                    self.suggestions.list = outcome.unwrap_or_default();
+                    match outcome {
+                        Err(e) if opening => self.say(&e.to_string()),
+                        found => self.suggestions.list = found.unwrap_or_default(),
+                    }
+                    self.suggestions.list_for = text;
+                    if opening {
+                        self.open_first_suggestion();
+                    } else if let Some(song) = self.pasted_song() {
+                        self.hint(song);
+                    }
                 }
                 if let Some(next) = self.suggestions.waiting.take() {
                     self.suggest(next);
@@ -958,13 +1005,8 @@ impl App {
             Msg::Discord(status) => self.discord_status = status,
             Msg::SolverReady => {
                 self.ask_premium();
-                // Geçen seferden kalan şarkı, düğmeye basılınca beklemeden başlasın.
-                let waiting = self.current_track().filter(|_| self.phase == Phase::Idle);
-                if let Some(id) = waiting.map(|track| track.id.clone())
-                    && self.account == Account::SignedIn
-                    && solver::ready().is_some()
-                {
-                    self.find_address(id, Source::Direct);
+                if self.account == Account::SignedIn && solver::ready().is_some() {
+                    self.prepare_waiting();
                 }
             }
             Msg::Mixes(mixes) => self.mixes = mixes,
@@ -979,6 +1021,7 @@ impl App {
                 self.prepare_next();
                 self.load_account();
                 self.start_over();
+                self.prepare_solver();
             }
             Msg::SignInEnded(Err(e)) => {
                 self.account = Account::SignedOut;
@@ -1005,8 +1048,11 @@ impl App {
                 self.receive_address(id, outcome);
             }
             Msg::Release { trouble, version, release } => self.receive_release(trouble, version, release),
+            Msg::LookForVersion => self.look_for_version(false),
+            Msg::Version(asked, found) => self.receive_version(asked, found),
+            Msg::Renewed(outcome) => self.receive_renewal(outcome),
             Msg::Repaired(outcome) => self.receive_repair(outcome),
-            Msg::Missing(missing) => self.set_up(missing),
+            Msg::Missing(missing) => self.receive_missing(missing),
             Msg::SetUp(outcome) => self.receive_set_up(outcome),
             Msg::Player(generation, _) if generation != self.loaded => {} // eski şarkı
             Msg::Player(_, Event::Started) => {
@@ -1106,7 +1152,9 @@ impl App {
             }
             Err(e) => {
                 self.addresses.remove(&id);
-                if wanted {
+                if wanted && self.needs_tools(&e) {
+                    self.set_up(self.mending.missing.clone()); // bitince şarkıya dönülecek
+                } else if wanted {
                     let signed_in = self.account == Account::SignedIn;
                     self.phase = Phase::Failed(match resolver::is_robot_check(&e) {
                         true if signed_in => "Şu an açılmıyor, biraz sonra dene".into(),
@@ -1128,7 +1176,7 @@ impl App {
             self.phase = Phase::Failed(error);
             return;
         };
-        let first = self.route.start(Source::Direct);
+        let first = self.route.start(Source::Direct, self.premium());
         if first > Source::Direct {
             // Bu hesaba açılmayan yollardan bulunmuş adresleri unut.
             self.addresses.retain(|_, address| {
@@ -1152,6 +1200,13 @@ impl App {
     }
 
     // --- Sayfalar -------------------------------------------------------------------
+
+    /// Girişsiz şarkıları da yt-dlp bulsun.
+    #[cfg(test)]
+    pub(crate) fn distrust_guest_route(&mut self) {
+        self.route = Route::without_guest();
+        self.addresses.clear();
+    }
 
     fn new_number(&mut self) -> u64 {
         self.last_number += 1;
@@ -1299,6 +1354,7 @@ impl App {
 
     fn suggest(&mut self, text: String) {
         let text = text.trim().to_owned();
+        self.suggestions.opening.take_if(|link| *link != text); // vazgeçip başka şey yazdı
         if self.suggestions.asked.is_some() {
             self.suggestions.waiting = Some(text);
             return;
@@ -1306,15 +1362,54 @@ impl App {
         self.suggestions.asked = Some(text.clone());
         let client = self.client.clone();
         self.outbox.run(move || {
-            let found = client.suggest(&text);
+            let found = match (links::is_link(&text), links::read(&text)) {
+                (true, None) => Err(ApiError::Other("Bu bağlantı tanınmadı. YouTube bağlantısı olmalı".into())),
+                (_, Some(place)) => {
+                    let cards = client.look_up(&place);
+                    cards.map(|cards| cards.into_iter().map(|card| Suggestion::Card(Box::new(card))).collect())
+                }
+                _ => client.suggest(&text),
+            };
             Msg::Suggested(text, found)
         });
+    }
+
+    /// Bağlantıda Enter'a basıldı: şarkıysa çalar, liste ya da sanatçıysa sayfası açılır.
+    fn open_link(&mut self, link: String) {
+        if self.suggestions.list_for == link && !self.suggestions.list.is_empty() {
+            return self.open_first_suggestion();
+        }
+        self.suggestions.opening = Some(link.clone());
+        if self.suggestions.asked.as_ref() != Some(&link) {
+            self.suggest(link);
+        }
+    }
+
+    fn open_first_suggestion(&mut self) {
+        if let Some(first) = self.suggestions.list.first().map(Action::from) {
+            self.apply(first);
+        }
+    }
+
+    /// Yapıştırılan bağlantı bir şarkıysa kimliği; tıklanmadan hazırlansın.
+    fn pasted_song(&self) -> Option<String> {
+        let link = links::is_link(&self.suggestions.list_for);
+        match self.suggestions.list.first().filter(|_| link)? {
+            Suggestion::Card(card) => match &card.target {
+                Target::Song(track) => Some(track.id.clone()),
+                _ => None,
+            },
+            Suggestion::Query { .. } => None,
+        }
     }
 
     fn search(&mut self) {
         let query = self.query.trim().to_owned();
         if query.is_empty() {
             return;
+        }
+        if links::is_link(&query) {
+            return self.open_link(query);
         }
         self.player_page = false;
         // Art arda aramalar geçmişte tek sayfa sayılsın.
@@ -1429,7 +1524,7 @@ impl App {
             self.lined_up = None; // yeni uzunlukla baştan verilsin
             self.player.call_off();
         }
-        if (old.discord, &old.discord_app) != (new.discord, &new.discord_app) {
+        if old.discord != new.discord {
             self.connect_discord();
         }
         self.settings.save();
@@ -1452,10 +1547,10 @@ impl App {
     fn connect_discord(&mut self) {
         self.discord = None; // eskisi bağlantıyı kapatsın
         self.discord_status = discord::Status::Searching;
-        if self.settings.discord && discord::is_valid(&self.settings.discord_app) {
+        if self.settings.discord {
             let outbox = self.outbox.clone();
             let report = move |status| outbox.send(Msg::Discord(status));
-            self.discord = Some(Discord::start(self.settings.discord_app.clone(), report));
+            self.discord = Some(Discord::start(report));
         }
     }
 
@@ -1794,12 +1889,20 @@ impl App {
             return;
         }
         self.addresses.insert(id.clone(), Address::Pending);
-        let from = self.route.start(from);
+        let from = self.route.start(from, self.premium());
         let client = self.client.clone();
         self.outbox.run(move || {
             let outcome = resolver::resolve(&id, &client, from);
             Msg::Resolved(id, from, outcome)
         });
+    }
+
+    /// Geçen seferden kalan şarkı, düğmeye basılınca beklemeden başlasın.
+    fn prepare_waiting(&mut self) {
+        let waiting = self.current_track().filter(|_| self.phase == Phase::Idle);
+        if let Some(id) = waiting.map(|track| track.id.clone()) {
+            self.find_address(id, Source::Direct);
+        }
     }
 
     /// Sıradaki şarkının adresini önden buldurur ki geçiş beklemesiz olsun.

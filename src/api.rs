@@ -6,11 +6,13 @@
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::feed::{Card, Feed, Link};
+use crate::feed::{Card, Feed, Link, Target};
+use crate::links::Place;
 use crate::login::Keeper;
 use crate::lyrics::Lyrics;
 use crate::parse::*;
@@ -20,6 +22,8 @@ use crate::session::{ORIGIN, Session};
 const WEB: (&str, &str) = ("WEB_REMIX", "1.20261201.01.00");
 /// Zamanlı şarkı sözlerini yalnızca telefon uygulamasına veriyor.
 const PHONE: (&str, &str) = ("ANDROID_MUSIC", "7.21.50");
+/// Girişsiz dinleyene ses adreslerini karıştırmadan gönderiyor; yt-dlp de bunu kullanıyor.
+const HEADSET: (&str, &str) = ("VISIONOS", "1.02");
 /// "Beğendiğiniz müzikler" listesinin sabit kimliği.
 pub const LIKED: &str = "VLLM";
 
@@ -233,6 +237,14 @@ pub struct Client {
     pub login: Arc<Keeper>,
     /// Varsa 256 kbps iste.
     pub high_quality: bool,
+    /// YouTube'un girişsiz gelene verdiği ziyaretçi numarası; alındıysa.
+    visitor: Arc<Mutex<Option<String>>>,
+}
+
+impl Client {
+    pub fn new(agent: ureq::Agent, login: Arc<Keeper>, high_quality: bool) -> Self {
+        Self { agent, login, high_quality, visitor: Arc::default() }
+    }
 }
 
 // Okuma istekleri
@@ -254,6 +266,38 @@ impl Client {
     pub fn suggest(&self, text: &str) -> Result<Vec<Suggestion>, ApiError> {
         let page = self.post("music/get_search_suggestions", "", json!({ "input": text }))?;
         Ok(parse_suggestions(&page))
+    }
+
+    /// Yapıştırılan bağlantıda ne var? Şarkı bir listenin içindense ikisi de gelir.
+    pub fn look_up(&self, place: &Place) -> Result<Vec<Card>, ApiError> {
+        let nothing = || ApiError::Other("Bu bağlantıda açılacak bir şey bulunamadı".into());
+        match place {
+            Place::Song { video, list } => thread::scope(|scope| {
+                let list = list.as_deref().map(|list| scope.spawn(|| self.look_up(list)));
+                let song = self.extras(Some(video), None)?.tracks.into_iter().next();
+                let mut cards = vec![Card::from(song.ok_or_else(nothing)?)];
+                // Listesi gizliyse şarkı yine açılsın.
+                cards.extend(list.and_then(|list| list.join().ok()?.ok()).into_iter().flatten());
+                Ok(cards)
+            }),
+            Place::Page(id) => match Target::of_page(Link::new(id), "") {
+                Target::List(list) => {
+                    let (header, _) = self.playlist(id)?.header.ok_or_else(nothing)?;
+                    Ok(vec![Card::from(Playlist { id: list.id, ..header })])
+                }
+                target => {
+                    let header = self.feed(&Link::new(id))?.header.ok_or_else(nothing)?;
+                    let (title, thumb) = (header.title, header.thumb);
+                    Ok(vec![Card { title, subtitle: "Sanatçı".into(), thumb, target }])
+                }
+            },
+            Place::Path(path) => {
+                let body = json!({ "url": format!("{ORIGIN}/{path}") });
+                let page = self.post("navigation/resolve_url", "", body)?;
+                let id = page.pointer("/endpoint/browseEndpoint/browseId").and_then(Value::as_str);
+                self.look_up(&Place::Page(id.ok_or_else(nothing)?.to_owned()))
+            }
+        }
     }
 
     /// Hesabın adı ve resmi. Premium olup olmadığını `resolver::has_premium` buluyor.
@@ -380,6 +424,29 @@ impl Client {
             "playbackContext": { "contentPlaybackContext": playback },
         });
         self.post("player", "", body)
+    }
+
+    /// Şarkının girişsiz 128 kbps'lik ses dosyaları. Adresleri açık gelir, çözmek gerekmez.
+    pub fn guest_player(&self, id: &str) -> Result<Value, ApiError> {
+        let (name, version) = HEADSET;
+        // Vermezse sebebini yt-dlp'nin hataları gibi İngilizce söylesin, ikisini aynı yer okuyor.
+        let context = json!({ "client": {
+            "clientName": name, "clientVersion": version, "hl": "en", "gl": "TR",
+            "visitorData": self.visitor()? }});
+        self.request(None, "player", "", json!({
+            "context": context, "videoId": id, "contentCheckOk": true, "racyCheckOk": true }))
+    }
+
+    /// Siteyi ilk kez açan herkese verilen numara. Uygulama açık kaldıkça aynısı kullanılıyor.
+    fn visitor(&self) -> Result<String, ApiError> {
+        let mut visitor = self.visitor.lock().unwrap();
+        if let Some(visitor) = &*visitor {
+            return Ok(visitor.clone());
+        }
+        let page = self.send(WEB, None, "visitor_id", "", json!({}))?;
+        let new = page.pointer("/responseContext/visitorData").and_then(Value::as_str);
+        let new = new.ok_or_else(|| ApiError::Other("YouTube ziyaretçi numarası vermedi".into()))?;
+        Ok(visitor.insert(new.to_owned()).clone())
     }
 }
 
@@ -545,6 +612,16 @@ impl Client {
     ) -> Result<Value, ApiError> {
         body["context"] = json!({ "client": {
             "clientName": name, "clientVersion": version, "hl": "tr", "gl": "TR" }});
+        self.request(session, endpoint, query, body)
+    }
+
+    fn request(
+        &self,
+        session: Option<&Session>,
+        endpoint: &str,
+        query: &str,
+        body: Value,
+    ) -> Result<Value, ApiError> {
         let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false{query}");
         let mut request = self.agent.post(url).header("Origin", ORIGIN);
         if let Some(session) = session {
@@ -661,7 +738,33 @@ mod tests {
 
     fn signed_out() -> Client {
         let login = Arc::new(Keeper::new(None));
-        Client { agent: crate::http_agent(), login, high_quality: true }
+        Client::new(crate::http_agent(), login, true)
+    }
+
+    /// Her tür bağlantı doğru yere gitmeli.
+    #[test]
+    #[ignore = "internet ister"]
+    fn pasted_links_lead_somewhere() {
+        let client = &signed_out();
+        let look_up = |link: &str| client.look_up(&crate::links::read(link).unwrap());
+        let list = "PLexq5cxhVyKITAzYcI7dRChk6K2P0NfMw";
+        let both = format!("https://music.youtube.com/watch?v=4D7u5KF7SP8&list={list}");
+        let cards = look_up(&both).unwrap();
+        assert!(matches!(&cards[0].target, Target::Song(song) if song.id == "4D7u5KF7SP8" && !song.artist.is_empty()));
+        assert!(matches!(&cards[1].target, Target::List(found) if found.id == format!("VL{list}")));
+        for (link, artist) in [
+            ("https://www.youtube.com/@tarkan", true),
+            ("https://music.youtube.com/channel/UCnxZBLfmnZwjh8vSg6Kt-Dg", true),
+            ("https://music.youtube.com/playlist?list=OLAK5uy_kNhM2yaBTOVwrcZJepB1C9P3-n5_Sfy5c", false),
+            ("https://music.youtube.com/browse/MPREb_K8qWMWVqXGi", false),
+        ] {
+            let cards = look_up(link).unwrap();
+            println!("{link}: {} / {}", cards[0].title, cards[0].subtitle);
+            assert!(cards.len() == 1 && !cards[0].title.is_empty() && cards[0].thumb.is_some(), "{link}");
+            assert_eq!(cards[0].is_artist(), artist, "{link}");
+        }
+        assert!(look_up("https://www.youtube.com/@boyle-bir-kanal-yoktur-9913").is_err());
+        assert!(look_up("https://youtu.be/AAAAAAAAAAA").is_err());
     }
 
     /// 125 şarkılık herkese açık bir liste: iki sayfa, giriş gerekmez.

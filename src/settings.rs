@@ -79,10 +79,8 @@ pub struct Settings {
     pub stats: bool,
     /// Pencere kapatılınca saatin yanındaki simgede çalışmaya devam et.
     pub tray: bool,
-    /// Çalan şarkıyı Discord profilinde göster…
+    /// Çalan şarkıyı Discord profilinde göster.
     pub discord: bool,
-    /// …kullanıcının Discord'da açtığı uygulamanın kimliğiyle.
-    pub discord_app: String,
     pub small_sidebar: bool,
     pub volume: f32,
     /// Ses nereden çıksın? `None`: Windows'ta ne seçiliyse oradan.
@@ -116,7 +114,6 @@ impl Default for Settings {
             stats: true,
             tray: true,
             discord: false,
-            discord_app: String::new(),
             small_sidebar: false,
             volume: 0.5,
             speaker: None,
@@ -184,7 +181,6 @@ impl Settings {
             stats: flag("istatistikler", default.stats),
             tray: flag("tepside_calis", default.tray),
             discord: flag("discord", default.discord),
-            discord_app: value["discord_kimligi"].as_str().unwrap_or_default().to_owned(),
             small_sidebar: flag("dar_menu", default.small_sidebar),
             volume: volume.clamp(0.0, 1.0),
             speaker: value["ses_cikisi"]["kimlik"].as_str().map(|id| Speaker {
@@ -226,7 +222,6 @@ impl Settings {
             "istatistikler": self.stats,
             "tepside_calis": self.tray,
             "discord": self.discord,
-            "discord_kimligi": self.discord_app,
             "dar_menu": self.small_sidebar,
             "ses": self.volume,
             "alarm": self.alarm.to_json(),
@@ -263,7 +258,6 @@ mod tests {
             stats: false,
             tray: false,
             discord: true,
-            discord_app: "123456789012345678".into(),
             small_sidebar: true,
             volume: 0.25,
             speaker: Some(Speaker { id: "wasapi:{0.0.0}".into(), name: "Kulaklık".into() }),

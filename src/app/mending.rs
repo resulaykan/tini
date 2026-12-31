@@ -1,10 +1,10 @@
-//! İlk açılışta eksik programları kurmak; şarkılar yavaş açılmaya ya da açılmamaya başlayınca
-//! bunu fark edip güncellemeyi önermek.
+//! Eksik programları gerekince kurmak; şarkılar yavaş açılmaya ya da açılmamaya başlayınca bunu
+//! fark edip güncellemeyi önermek.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Account, App, Msg, Phase};
+use super::{Account, Address, App, Msg, Phase};
 use crate::repair::{self, Progress, Release, Tool};
 use crate::resolver::{Source, StreamInfo, is_robot_check};
 use crate::{session, solver};
@@ -31,7 +31,7 @@ pub(crate) struct Mending {
     pub(crate) state: Repair,
     /// Kurulu yt-dlp'nin sürümü; bakıldıysa.
     pub(crate) version: Option<String>,
-    /// İlk kurulumda kurulacaklar; bitince boşalır.
+    /// Bu bilgisayarda olmayanlar; kurulunca boşalır.
     pub(crate) missing: Vec<Tool>,
     /// Şarkılarda sorun görüldü; bildirim ekranda dursun.
     pub(crate) notice: bool,
@@ -40,17 +40,38 @@ pub(crate) struct Mending {
 }
 
 impl App {
-    /// Tını'nın tek dosya olarak gittiği bilgisayarda eksikleri kurar.
-    pub(super) fn set_up(&mut self, missing: Vec<Tool>) {
-        self.set_up_from(missing, repair::latest);
+    /// Açılışta eksiklere bakıldı. Girişsiz dinleyen onlarca megabayt inmesini beklemesin.
+    pub(super) fn receive_missing(&mut self, missing: Vec<Tool>) {
+        self.mending.missing = missing;
+        if self.account == Account::SignedIn {
+            self.prepare_solver();
+        } else {
+            self.prepare_waiting();
+        }
     }
 
-    /// `find` paketin nereden ineceğini söyler; denemeler kendi paketini veriyor.
-    pub(crate) fn set_up_from(
-        &mut self,
-        missing: Vec<Tool>,
-        find: impl Fn(&ureq::Agent, Tool) -> Result<Release, String> + Send + 'static,
-    ) {
+    /// Girişli hızlı yolun gerektirdiklerini hazırlar.
+    pub(super) fn prepare_solver(&mut self) {
+        if matches!(self.mending.state, Repair::Working(_)) || solver::ready().is_some() {
+            return;
+        }
+        if !self.mending.missing.is_empty() {
+            return self.set_up(self.mending.missing.clone());
+        }
+        let agent = self.client.agent.clone();
+        self.outbox.run(move || {
+            solver::prepare(&agent);
+            Msg::SolverReady
+        });
+    }
+
+    /// Şarkı bu hatayla açılmadı; eksik programlar kurulunca açılabilir mi?
+    pub(super) fn needs_tools(&self, error: &str) -> bool {
+        let untried = matches!(self.mending.state, Repair::Idle);
+        untried && !self.mending.missing.is_empty() && !is_robot_check(error)
+    }
+
+    pub(super) fn set_up(&mut self, missing: Vec<Tool>) {
         let progress = Arc::new(Progress::default());
         self.mending.state = Repair::Working(progress.clone());
         self.mending.missing.clone_from(&missing);
@@ -58,7 +79,8 @@ impl App {
         let (agent, ctx) = (self.client.agent.clone(), self.outbox.ctx.clone());
         self.outbox.run(move || {
             let songs_wait = repair::SETTING_UP.lock().unwrap_or_else(|e| e.into_inner());
-            let releases = missing.iter().map(|&tool| find(&agent, tool)).collect::<Result<Vec<_>, _>>();
+            let find = |&tool| Ok((tool, repair::latest(&agent, tool)?));
+            let releases = missing.iter().map(find).collect::<Result<Vec<_>, String>>();
             let outcome = releases.and_then(|releases| {
                 let repaint = || ctx.request_repaint();
                 repair::install_all(&agent, &session::data_dir(), &releases, &progress, repaint)
@@ -77,18 +99,35 @@ impl App {
                 self.mending = Mending::default();
                 self.say("Her şey hazır, iyi dinlemeler");
                 self.outbox.send(Msg::SolverReady);
+                if self.account == Account::SignedIn {
+                    // Beklerken girişsiz bulunanlar 128 kbps; sıradakiler yeniden bulunsun.
+                    let guest = |address: &Address| matches!(address, Address::Ready(i) if i.source == Source::Guest);
+                    self.addresses.retain(|_, address| !guest(address));
+                    self.prepare_next();
+                }
                 self.try_again();
             }
             Err(e) => {
+                if self.is_stuck() {
+                    self.phase = Phase::Failed(e.clone());
+                }
                 self.mending.state = Repair::Failed(e);
                 self.mending.notice = true;
             }
         }
     }
 
+    /// Çalınmak istenen şarkının adresi yok, arayan da yok: kurulumu bekliyor.
+    fn is_stuck(&self) -> bool {
+        let track = self.current_track().filter(|_| self.phase == Phase::Loading);
+        track.is_some_and(|track| !self.addresses.contains_key(&track.id))
+    }
+
     /// Açılamayan şarkı baştan denensin.
     fn try_again(&mut self) {
-        if matches!(self.phase, Phase::Failed(_)) {
+        if self.is_stuck() {
+            self.load_current();
+        } else if matches!(self.phase, Phase::Failed(_)) {
             self.toggle();
         }
     }
@@ -162,7 +201,8 @@ impl App {
         let (agent, ctx) = (self.client.agent.clone(), self.outbox.ctx.clone());
         self.outbox.run(move || {
             let data = session::data_dir();
-            let outcome = repair::install(&agent, &data, &release, &progress, || ctx.request_repaint());
+            let repaint = || ctx.request_repaint();
+            let outcome = repair::install(&agent, &data, Tool::YtDlp, &release, &progress, repaint);
             if outcome.is_ok() {
                 solver::renew(&agent); // çözücünün betiği de paketle geliyor
             }

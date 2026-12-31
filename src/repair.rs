@@ -1,6 +1,7 @@
 //! Şarkı adreslerini bulmak için gereken, Tını'yla gelmeyen iki program: yt-dlp ve Node.js.
 //!
-//! İlk açılışta eksik olanı kurar; Tını böylece başka bir bilgisayarda tek dosyayla açılır.
+//! Girişsiz dinleyen bunlara çoğunlukla ihtiyaç duymaz. Giriş yapılınca ya da bir şarkı başka
+//! türlü açılmayınca eksik olanı kurar; Tını böylece başka bilgisayarda tek dosyayla açılır.
 //! Sonrasında da kendini onarır: YouTube bir şey değiştirince düzeltmesi yt-dlp'nin yeni
 //! sürümüyle gelir.
 //!
@@ -12,7 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -102,6 +103,11 @@ pub fn missing(data: &Path) -> Vec<Tool> {
     there.into_iter().filter(|(_, there)| !there).map(|(tool, _)| tool).collect()
 }
 
+/// İlk kurulum sürüyor mu?
+pub fn is_setting_up() -> bool {
+    matches!(SETTING_UP.try_lock(), Err(TryLockError::WouldBlock))
+}
+
 /// İlk kurulum sürüyorsa bitmesini bekler; arayüz thread'inden çağırma.
 pub fn wait_for_setup() {
     drop(SETTING_UP.lock().unwrap_or_else(|e| e.into_inner()));
@@ -143,7 +149,6 @@ impl Progress {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
-    tool: Tool,
     /// "2026.12.12"
     pub version: String,
     url: String,
@@ -153,13 +158,14 @@ pub struct Release {
 }
 
 impl Release {
-    /// GitHub'ın yanıtından yt-dlp paketi.
-    pub fn parse(page: &Value) -> Option<Self> {
+    /// GitHub'ın yanıtından `package` adlı dosya. `home`: bundan başka yerden inmez.
+    pub fn parse(page: &Value, home: &str, package: &str) -> Option<Self> {
         let version = page["tag_name"].as_str()?;
-        let asset = page["assets"].as_array()?.iter().find(|asset| asset["name"] == PACKAGE)?;
-        let url = asset["browser_download_url"].as_str().filter(|url| url.starts_with(HOME))?;
+        let version = version.strip_prefix('v').unwrap_or(version);
+        let asset = page["assets"].as_array()?.iter().find(|asset| asset["name"] == package)?;
+        let url = asset["browser_download_url"].as_str().filter(|url| url.starts_with(home))?;
         let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
-        Self::checked(Tool::YtDlp, version, url.to_owned(), digest, asset["size"].as_u64()?)
+        Self::checked(version, url.to_owned(), digest, asset["size"].as_u64()?)
     }
 
     /// Node'un özet dosyasından paketi: `<özet>  node-v26.15.1-win-x64.zip`. Boyu orada yazmıyor.
@@ -170,13 +176,13 @@ impl Release {
         })?;
         let url = format!("{NODE_HOME}v{version}/node-v{version}-win-x64.zip");
         let size = size(&url)?;
-        Self::checked(Tool::Node, version, url, digest, size)
+        Self::checked(version, url, digest, size)
     }
 
-    fn checked(tool: Tool, version: &str, url: String, digest: &str, size: u64) -> Option<Self> {
+    fn checked(version: &str, url: String, digest: &str, size: u64) -> Option<Self> {
         let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
         let sound = hex && !numbers(version).is_empty() && (1..=LARGEST).contains(&size);
-        sound.then(|| Self { tool, version: version.to_owned(), url, digest: digest.to_lowercase(), size })
+        sound.then(|| Self { version: version.to_owned(), url, digest: digest.to_lowercase(), size })
     }
 
     pub fn is_newer_than(&self, version: Option<&str>) -> bool {
@@ -194,6 +200,10 @@ fn numbers(version: &str) -> Vec<u32> {
 }
 
 pub fn latest(agent: &ureq::Agent, tool: Tool) -> Result<Release, String> {
+    #[cfg(test)]
+    if let Some((_, local)) = tests::LOCAL.lock().unwrap().iter().find(|(of, _)| *of == tool) {
+        return Ok(local.clone());
+    }
     let (place, address) = match tool {
         Tool::YtDlp => ("GitHub", LATEST),
         Tool::Node => ("nodejs.org", NODE_LATEST),
@@ -203,7 +213,7 @@ pub fn latest(agent: &ureq::Agent, tool: Tool) -> Result<Release, String> {
     let answer = answer.as_mut().map_err(|e| format!("{place} adresine ulaşılamadı: {e}"))?;
     let unread = |e: ureq::Error| format!("Yanıt okunamadı: {e}");
     let release = match tool {
-        Tool::YtDlp => Release::parse(&answer.body_mut().read_json().map_err(unread)?),
+        Tool::YtDlp => Release::parse(&answer.body_mut().read_json().map_err(unread)?, HOME, PACKAGE),
         Tool::Node => Release::parse_node(&answer.body_mut().read_to_string().map_err(unread)?, |url| {
             let head = agent.head(url).header("User-Agent", "Tini").call().ok()?;
             head.headers().get("content-length")?.to_str().ok()?.parse().ok()
@@ -229,7 +239,8 @@ fn version_of(tool: Tool, exe: &Path) -> Option<String> {
     (output.status.success() && !numbers(&version).is_empty()).then_some(version)
 }
 
-fn quiet(command: &mut Command) -> &mut Command {
+/// Konsol penceresi parlayıp sönmesin.
+pub fn quiet(command: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;
     command.creation_flags(resolver::CREATE_NO_WINDOW)
 }
@@ -251,11 +262,11 @@ pub fn tidy(data: &Path) {
 pub fn install(
     agent: &ureq::Agent,
     data: &Path,
+    tool: Tool,
     release: &Release,
     progress: &Progress,
     changed: impl Fn(),
 ) -> Result<(), String> {
-    let tool = release.tool;
     let (zip, new) = (data.join(tool.zip_name()), data.join(tool.new_name()));
     let _ = fs::remove_dir_all(&new);
     let outcome = fs::create_dir_all(&new)
@@ -277,21 +288,25 @@ pub fn install(
 pub fn install_all(
     agent: &ureq::Agent,
     data: &Path,
-    releases: &[Release],
+    releases: &[(Tool, Release)],
     progress: &Progress,
     changed: impl Fn() + Sync,
 ) -> Result<(), String> {
-    progress.expect(releases.iter().map(|release| release.size).sum());
+    progress.expect(releases.iter().map(|(_, release)| release.size).sum());
     let changed = &changed;
     std::thread::scope(|scope| {
-        let start = |release| scope.spawn(move || install(agent, data, release, progress, changed));
+        let start = |(tool, release): &(Tool, Release)| {
+            let (tool, release) = (*tool, release.clone());
+            scope.spawn(move || install(agent, data, tool, &release, progress, changed))
+        };
         let jobs: Vec<_> = releases.iter().map(start).collect();
         let ends = jobs.into_iter().map(|job| job.join().unwrap_or_else(|_| Err("Kurulum yarıda kaldı".into())));
         ends.fold(Ok(()), Result::and)
     })
 }
 
-fn download(
+/// Dosyayı indirir; boyu ya da özeti tutmazsa hata.
+pub fn download(
     agent: &ureq::Agent,
     release: &Release,
     to: &Path,
@@ -376,7 +391,7 @@ fn swap(tool: Tool, data: &Path) -> Result<(), String> {
 }
 
 /// Yeni yazılan dosyalara virüs tarayıcısı bir süre dokunuyor; birkaç kez dene.
-fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut outcome = fs::rename(from, to);
     for _ in 0..10 {
         if outcome.is_ok() {
@@ -393,6 +408,14 @@ pub mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Denemede internetteki yerine kurulacak paketler.
+    pub static LOCAL: Mutex<Vec<(Tool, Release)>> = Mutex::new(Vec::new());
+
+    /// Aynı paket, ama indirileceği yere ulaşılamıyor.
+    pub fn out_of_reach(release: &Release) -> Release {
+        Release { url: "http://127.0.0.1:9/paket.zip".into(), ..release.clone() }
+    }
+
     fn page(url: &str) -> Value {
         json!({ "tag_name": "2027.01.05", "assets": [
             { "name": "yt-dlp.exe", "size": 5 },
@@ -403,13 +426,14 @@ pub mod tests {
 
     #[test]
     fn reads_only_the_official_package() {
-        let release = Release::parse(&page(&format!("{HOME}2027.01.05/{PACKAGE}"))).unwrap();
+        let parse = |page: &Value| Release::parse(page, HOME, PACKAGE);
+        let release = parse(&page(&format!("{HOME}2027.01.05/{PACKAGE}"))).unwrap();
         assert_eq!((release.version.as_str(), release.megabytes()), ("2027.01.05", 2));
         assert_eq!(release.digest, "ab".repeat(32));
-        assert!(Release::parse(&page("https://example.com/yt-dlp_win.zip")).is_none());
+        assert!(parse(&page("https://example.com/yt-dlp_win.zip")).is_none());
         let mut nameless = page(HOME);
         nameless["assets"][1]["digest"] = Value::Null;
-        assert!(Release::parse(&nameless).is_none(), "özeti olmayan paket kurulmamalı");
+        assert!(parse(&nameless).is_none(), "özeti olmayan paket kurulmamalı");
     }
 
     #[test]
@@ -433,7 +457,7 @@ pub mod tests {
 
     #[test]
     fn compares_versions() {
-        let release = Release::parse(&page(HOME)).unwrap();
+        let release = Release::parse(&page(HOME), HOME, PACKAGE).unwrap();
         assert!(release.is_newer_than(Some("2026.12.12")) && release.is_newer_than(None));
         assert!(release.is_newer_than(Some("2027.01.04")));
         assert!(!release.is_newer_than(Some("2027.01.05")) && !release.is_newer_than(Some("2027.01.05.1")));
@@ -492,10 +516,18 @@ pub mod tests {
         let version = version.expect("bilgisayardaki kopya çalışmıyor");
         assert!(quiet(&mut tar).status().unwrap().success());
         let _ = fs::remove_dir_all(work.join("paket"));
-        let digest = sha256(&zip).unwrap();
-        let mut bytes = fs::read(&zip).unwrap();
-        let size = bytes.len() as u64;
+        let bytes = fs::read(&zip).unwrap();
         fs::remove_file(zip).unwrap();
+        serve(version, bytes, body)
+    }
+
+    /// Dosyayı bir kez veren küçük sunucu. `body` yolda bozulmasını taklit eder.
+    pub fn serve(version: String, mut bytes: Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) -> Release {
+        let file = std::env::temp_dir().join(format!("tini-ozet-{}-{}", std::process::id(), bytes.len()));
+        fs::write(&file, &bytes).unwrap();
+        let digest = sha256(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        let size = bytes.len() as u64;
         body(&mut bytes);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/paket.zip", listener.local_addr().unwrap());
@@ -505,7 +537,7 @@ pub mod tests {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
             let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&bytes));
         });
-        Release { tool, version, url, digest, size }
+        Release { version, url, digest, size }
     }
 
     #[test]
@@ -517,21 +549,22 @@ pub mod tests {
         fs::create_dir_all(&own).unwrap();
         fs::write(own.join(Tool::YtDlp.exe()), "eski").unwrap();
         let agent = crate::http_agent();
-        let install = |release: &Release| install(&agent, &data, release, &Progress::default(), || ());
+        let install = |tool, release: &Release| install(&agent, &data, tool, release, &Progress::default(), || ());
         // Yolda bir baytı değişen, yarıda kesilen ve başka sürüm çıkan paket kurulmamalı.
         let half = |bytes: &mut Vec<u8>| bytes[1000] ^= 1;
-        let error = install(&publish(Tool::YtDlp, &data, half)).unwrap_err();
+        let error = install(Tool::YtDlp, &publish(Tool::YtDlp, &data, half)).unwrap_err();
         assert!(error.contains("özetle uyuşmuyor"), "{error}");
-        let error = install(&publish(Tool::YtDlp, &data, |bytes| bytes.truncate(100_000))).unwrap_err();
+        let cut = |bytes: &mut Vec<u8>| bytes.truncate(100_000);
+        let error = install(Tool::YtDlp, &publish(Tool::YtDlp, &data, cut)).unwrap_err();
         assert!(error.contains("yarıda kesildi"), "{error}");
         let good = publish(Tool::YtDlp, &data, |_| ());
-        let error = install(&Release { version: "2099.01.01".into(), ..good }).unwrap_err();
+        let error = install(Tool::YtDlp, &Release { version: "2099.01.01".into(), ..good }).unwrap_err();
         assert!(error.contains("sürümü çıktı"), "{error}");
         assert_eq!(fs::read_to_string(own.join(Tool::YtDlp.exe())).unwrap(), "eski");
         // Sağlam paketler.
         for tool in [Tool::YtDlp, Tool::Node] {
             let good = publish(tool, &data, |_| ());
-            install(&good).unwrap();
+            install(tool, &good).unwrap();
             assert_eq!(version_of(tool, &tool.own(&data).unwrap()), Some(good.version));
         }
         assert!(own.join("_internal/yt_dlp_ejs/yt/solver/core.min.js").is_file());

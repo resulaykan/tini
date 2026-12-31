@@ -69,6 +69,17 @@ impl From<Track> for Card {
     }
 }
 
+impl From<Playlist> for Card {
+    fn from(list: Playlist) -> Self {
+        Self {
+            title: list.title.clone(),
+            subtitle: list.subtitle.replace('\n', " • "),
+            thumb: list.thumb.clone(),
+            target: Target::List(list),
+        }
+    }
+}
+
 /// Ruh hâli ve tür düğmeleri.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tag {
@@ -309,23 +320,21 @@ fn carousel(shelf: &Value) -> Shelf {
     }
 }
 
-/// Adresin bir listeye mi yoksa sayfaya mı gittiğini kimliğinin başı söylüyor.
 fn target(endpoint: &Value, title: &str) -> Option<Target> {
-    let mut link = Link::parse(Some(endpoint))?;
-    // Sırasıyla çalma listesi, albüm ve podcast.
-    if ["VL", "MPREb_", "MPSP"].iter().any(|start| link.id.starts_with(start)) {
-        return Some(Target::List(Playlist {
-            id: link.id,
-            title: title.to_owned(),
-            subtitle: String::new(),
-            thumb: None,
-        }));
+    Some(Target::of_page(Link::parse(Some(endpoint))?, title))
+}
+
+impl Target {
+    /// Sayfa bir liste mi yoksa başka bir şey mi, kimliğinin başı söylüyor.
+    pub fn of_page(link: Link, title: &str) -> Self {
+        // Sırasıyla çalma listesi, albüm ve podcast.
+        if ["VL", "MPREb_", "MPSP"].iter().any(|start| link.id.starts_with(start)) {
+            return Self::List(Playlist { id: link.id, title: title.to_owned(), ..Playlist::default() });
+        }
+        // Kitaplıktaki sanatçı kendi şarkılarını açıyor; biz asıl sanatçı sayfasına gidiyoruz.
+        let artist = link.id.strip_prefix("MPLA").map(Link::new);
+        Self::Page(artist.unwrap_or(link))
     }
-    // Kitaplıktaki sanatçı kendi şarkılarını açıyor; biz asıl sanatçı sayfasına gidiyoruz.
-    if let Some(artist) = link.id.strip_prefix("MPLA") {
-        link = Link::new(artist);
-    }
-    Some(Target::Page(link))
 }
 
 fn parse_card(card: &Value) -> Option<Card> {

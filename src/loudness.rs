@@ -176,6 +176,7 @@ fn level(power: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolver::Source;
 
     fn tone(seconds: f32, height: f32) -> Vec<f32> {
         let wave = |i: u32| (std::f32::consts::TAU * 997.0 * i as f32 / 48_000.0).sin() * height;
@@ -219,14 +220,23 @@ mod tests {
     #[test]
     #[ignore = "Premium girişi ister"]
     fn youtube_values_agree() {
-        use std::sync::Arc;
+        crate::solver::prepare(&crate::http_agent());
+        written_values_agree(crate::session::Session::load(), Source::Direct, 6);
+    }
 
+    #[test]
+    #[ignore = "internet ister"]
+    fn guest_values_agree() {
+        written_values_agree(None, Source::Guest, 3); // çok istek atınca robot sanıyor
+    }
+
+    fn written_values_agree(session: Option<crate::session::Session>, source: Source, count: usize) {
         let agent = crate::http_agent();
-        let login = Arc::new(crate::login::Keeper::new(crate::session::Session::load()));
-        let client = crate::api::Client { agent: agent.clone(), login, high_quality: true };
-        crate::solver::prepare(&agent);
+        let login = std::sync::Arc::new(crate::login::Keeper::new(session));
+        let client = crate::api::Client::new(agent.clone(), login, true);
         let check = |id: &str| {
-            let info = crate::resolver::resolve(id, &client, crate::resolver::Source::Direct).unwrap();
+            let info = crate::resolver::resolve(id, &client, source).unwrap();
+            assert_eq!(info.source, source, "{id}");
             let written = info.loudness;
             let download = crate::stream::Download::start(agent.clone(), info).unwrap();
             let measured = crate::player::measure(download.clone(), false).unwrap();
@@ -236,7 +246,8 @@ mod tests {
             assert!((leveled - TARGET).abs() < 0.5);
         };
         std::thread::scope(|scope| {
-            for id in ["qe8Q7mjxjig", "4D7u5KF7SP8", "a5uQMwRMHcs", "hQfhk3VH8tE", "kJQP7kiw5Fk", "fJ9rUzIMcZQ"] {
+            let ids = ["qe8Q7mjxjig", "4D7u5KF7SP8", "a5uQMwRMHcs", "hQfhk3VH8tE", "kJQP7kiw5Fk", "fJ9rUzIMcZQ"];
+            for id in ids.into_iter().take(count) {
                 scope.spawn(move || check(id));
             }
         });

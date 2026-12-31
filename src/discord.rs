@@ -2,8 +2,8 @@
 //!
 //! İnternete biz bağlanmıyoruz: Discord uygulaması bilgisayarda `discord-ipc-0` adında bir
 //! boru (named pipe) dinliyor, şarkıyı oraya yazıyoruz. Her mesajın önünde 8 bayt var:
-//! türü ve uzunluğu, küçük bayt önce. Discord bizi, kullanıcının Discord'un geliştirici
-//! sayfasında açtığı uygulamanın kimliğiyle tanıyor; o uygulamanın adı profilde görünüyor.
+//! türü ve uzunluğu, küçük bayt önce. Discord bizi, geliştirici sayfasında Tını adına açılmış
+//! uygulamanın kimliğiyle tanıyor; o uygulamanın adı profilde görünüyor.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use crate::api::Track;
 use crate::covers;
 
-/// Kullanıcının uygulamasını açıp kimliğini alacağı sayfa.
-pub const PORTAL: &str = "https://discord.com/developers/applications";
+/// Tını'nın Discord'daki kimliği. Gizli değil, şarkıyı gören herkese gidiyor.
+const APP: &str = "1587662516530712618";
 const PIPE: &str = r"\\.\pipe\discord-ipc-";
 /// Discord kapalıysa bu arayla yeniden bakılır.
 const RETRY: Duration = Duration::from_secs(15);
@@ -109,11 +109,6 @@ fn fit(text: &str) -> String {
     text.chars().chain(std::iter::repeat_n('\u{200B}', 2usize.saturating_sub(count))).collect()
 }
 
-/// Kimlik 17-20 haneli bir sayı.
-pub fn is_valid(app: &str) -> bool {
-    (17..=20).contains(&app.len()) && app.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// Discord'la konuşan thread'in kumandası; düşünce profil de boşalır.
 pub struct Discord {
     tx: Sender<Option<Activity>>,
@@ -122,8 +117,8 @@ pub struct Discord {
 
 impl Discord {
     /// `report` konuşan thread'den çağrılır.
-    pub fn start(app: String, report: impl Fn(Status) + Send + 'static) -> Self {
-        Self::start_on(PIPE, app, report)
+    pub fn start(report: impl Fn(Status) + Send + 'static) -> Self {
+        Self::start_on(PIPE, APP.into(), report)
     }
 
     fn start_on(pipe: &'static str, app: String, report: impl Fn(Status) + Send + 'static) -> Self {
@@ -345,8 +340,6 @@ mod tests {
         let bye = json!({ "code": 4000, "message": "Invalid Client ID" });
         write(&mut pipe.answers, CLOSE, &bye).unwrap();
         assert!(matches!(read(&mut pipe), Err(Failure::Refused(why)) if why == "Invalid Client ID"));
-        assert!(is_valid("123456789012345678"));
-        assert!(!is_valid("12345") && !is_valid("12345678901234567x"));
     }
 
     #[test]

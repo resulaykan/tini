@@ -1,8 +1,10 @@
 //! Bir şarkının gerçek ses adresini bulur.
 //!
-//! Üç yol var, hızlıdan yavaşa. Kendi isteğimiz yarım saniye sürüyor ama Premium
-//! girişi ve hazır bir `solver` istiyor. O olmazsa yt-dlp'ye soruyoruz (~4 sn): önce
-//! girişle, o da olmazsa girişsiz.
+//! 256 kbps için iki yol var. Kendi isteğimiz yarım saniye sürüyor ama Premium girişi ve
+//! hazır bir `solver` istiyor; o olmazsa yt-dlp'ye girişle soruyoruz (~4 sn).
+//!
+//! 128 kbps herkese açık. Onu da önce kendimiz soruyoruz (~0,1 sn, hiçbir program
+//! gerekmiyor), olmazsa yt-dlp'ye girişsiz (~10 sn).
 //!
 //! YouTube bu adresleri korumak için kullandığı JavaScript'i sık sık değiştiriyor.
 //! O yarışı kendimiz koşmak yerine yt-dlp'ye bırakıyoruz: bir şey bozulursa yt-dlp'yi
@@ -34,11 +36,16 @@ const SIGNED_IN_ARGS: &str = "youtube:formats=missing_pot;player_client=web_musi
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Adresin nereden geldiği, hızlıdan yavaşa.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+/// Adresin nereden geldiği, denenme sırasıyla.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
+    /// Girişle, kendi isteğimizle.
     Direct,
+    /// Girişle, yt-dlp'den.
     SignedIn,
+    /// Girişsiz, kendi isteğimizle.
+    Guest,
+    /// Girişsiz, yt-dlp'den.
     Anonymous,
 }
 
@@ -47,7 +54,8 @@ impl Source {
     pub fn next(self) -> Option<Self> {
         match self {
             Self::Direct => Some(Self::SignedIn),
-            Self::SignedIn => Some(Self::Anonymous),
+            Self::SignedIn => Some(Self::Guest),
+            Self::Guest => Some(Self::Anonymous),
             Self::Anonymous => None,
         }
     }
@@ -60,7 +68,7 @@ pub struct StreamInfo {
     pub urls: Vec<String>,
     pub user_agent: String,
     pub kbps: Option<u32>,
-    /// Girişsiz adresler üretildikten birkaç saniye sonra açılıyor; en geç bu ana kadar.
+    /// yt-dlp'nin girişsiz adresleri birkaç saniye sonra açılıyor; en geç bu ana kadar.
     opens: Option<u64>,
     expires: Option<u64>,
     /// Şarkının uzunluğu.
@@ -115,17 +123,30 @@ pub fn is_robot_check(error: &str) -> bool {
 /// `from` yolundan başlayıp gerekirse yavaşlara doğru iner. Birkaç saniye sürebilir;
 /// arayüz thread'inden çağırma.
 pub fn resolve(video_id: &str, client: &Client, from: Source) -> Result<StreamInfo, String> {
-    // İlk açılışta tıklanan şarkı, gereken programlar kurulunca kendiliğinden başlasın.
-    repair::wait_for_setup();
-    let session = client.login.current();
-    let session = session.as_deref();
-    if from == Source::Direct
-        && session.is_some()
-        && let Ok(info) = ask_directly(video_id, client)
-    {
-        return Ok(info);
+    if let Some(session) = client.login.current().filter(|_| from < Source::Guest) {
+        if from == Source::Direct
+            && let Ok(info) = ask_directly(video_id, client)
+        {
+            return Ok(info);
+        }
+        // yt-dlp'yi beklemeye yalnızca 256 kbps değer, o da kuruluysa.
+        if client.high_quality
+            && !repair::is_setting_up()
+            && let Ok(info) = ask_yt_dlp(video_id, Some(&session), &FORMATS)
+        {
+            return Ok(info);
+        }
     }
-    ask_yt_dlp(video_id, session.filter(|_| from < Source::Anonymous), formats(client))
+    if from < Source::Anonymous {
+        match ask_as_guest(video_id, client) {
+            Err(e) if !is_robot_check(&e) => {}
+            // Robot sandıysa yt-dlp de aynı yanıtı alır; üstelemeyelim.
+            outcome => return outcome,
+        }
+    }
+    // Eksik programlar kuruluyorsa şarkı bitince kendiliğinden başlasın.
+    repair::wait_for_setup();
+    ask_yt_dlp(video_id, None, &FORMATS[1..])
 }
 
 fn formats(client: &Client) -> &'static [u32] {
@@ -156,10 +177,37 @@ fn ask_directly(video_id: &str, client: &Client) -> Result<StreamInfo, String> {
         let name = field("sp").unwrap_or("sig");
         url += &format!("&{name}={}", percent_encode(&signature));
     }
-    let kbps = format["averageBitrate"].as_u64().map(|bits| (bits as f64 / 1000.0).round() as u32);
-    let info = StreamInfo::new(Source::Direct, url, USER_AGENT.into(), kbps, None)?;
     let has_high = Some(best_format(&page, &[PREMIUM]).is_some());
+    let info = describe(Source::Direct, format, url)?;
     Ok(StreamInfo { loudness: loudness(&page, format), has_high, ..info })
+}
+
+/// Giriş, yt-dlp ve Node istemeyen yol.
+fn ask_as_guest(video_id: &str, client: &Client) -> Result<StreamInfo, String> {
+    let page = client.guest_player(video_id).map_err(|e| e.to_string())?;
+    let format = guest_format(&page, video_id)?;
+    let url = format["url"].as_str().ok_or("adres yok")?.to_owned();
+    // Burada olduğu gibi yazıyor, site için gelen yanıttaki gibi farkı değil.
+    let loudness = page.pointer("/playerConfig/audioConfig/trackAbsoluteLoudnessLkfs");
+    let loudness = loudness.and_then(Value::as_f64).map(|lufs| lufs as f32);
+    Ok(StreamInfo { loudness, ..describe(Source::Guest, format, url)? })
+}
+
+fn guest_format<'a>(page: &'a Value, video_id: &str) -> Result<&'a Value, String> {
+    if page.pointer("/playabilityStatus/status").and_then(Value::as_str) != Some("OK") {
+        let reason = page.pointer("/playabilityStatus/reason").and_then(Value::as_str);
+        return Err(reason.unwrap_or("YouTube şarkıyı vermedi").to_owned());
+    }
+    // Vermek istemediğinde "bu uygulamada açılmıyor" diyen başka bir video gönderebiliyor.
+    if page.pointer("/videoDetails/videoId").and_then(Value::as_str) != Some(video_id) {
+        return Err("YouTube başka bir şarkı gönderdi".into());
+    }
+    best_format(page, &FORMATS[1..]).ok_or_else(|| "uygun ses biçimi yok".into())
+}
+
+fn describe(source: Source, format: &Value, url: String) -> Result<StreamInfo, String> {
+    let kbps = format["averageBitrate"].as_u64().map(|bits| (bits as f64 / 1000.0).round() as u32);
+    StreamInfo::new(source, url, USER_AGENT.into(), kbps, None)
 }
 
 /// Hesap Premium mu? Menülerde böyle bir satır yok; 256 kbps'i olduğunu bildiğimiz resmi
@@ -197,11 +245,7 @@ fn ask_yt_dlp(
     let mut error = "yt-dlp bulunamadı. Ayarlar → Uygulama'dan kurabilirsin".to_owned();
     for turn in 0..copies.len() {
         let at = (first + turn) % copies.len();
-        // Oturumda bir sorun varsa müzik dursun istemeyiz; girişsiz 128 kbps ile devam.
-        let outcome = session
-            .and_then(|session| run_yt_dlp(&copies[at], video_id, Some(session), formats).ok())
-            .map_or_else(|| run_yt_dlp(&copies[at], video_id, None, formats), Ok);
-        match outcome {
+        match run_yt_dlp(&copies[at], video_id, session, formats) {
             Ok(info) => {
                 WORKING.store(at, Ordering::Relaxed);
                 return Ok(info);
@@ -378,7 +422,7 @@ mod tests {
         let agent = crate::http_agent();
         let session = Session::load().expect("önce uygulamadan giriş yap");
         let login = std::sync::Arc::new(crate::login::Keeper::new(Some(session)));
-        let client = Client { agent: agent.clone(), login, high_quality: true };
+        let client = Client::new(agent.clone(), login, true);
         solver::prepare(&agent);
         for id in ["qe8Q7mjxjig", "4D7u5KF7SP8", "a5uQMwRMHcs"] {
             let started = std::time::Instant::now();
@@ -402,6 +446,48 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_gets_the_right_song_or_a_reason() {
+        let page = |status: &str, video: &str| serde_json::json!({
+            "playabilityStatus": { "status": status, "reason": "Sign in to confirm you’re not a bot" },
+            "videoDetails": { "videoId": video },
+            "streamingData": { "adaptiveFormats": [{ "itag": 251 }, { "itag": 140 }] } });
+        assert_eq!(guest_format(&page("OK", "a"), "a").unwrap()["itag"], 140);
+        assert!(guest_format(&page("OK", "b"), "a").is_err());
+        assert!(is_robot_check(&guest_format(&page("LOGIN_REQUIRED", "a"), "a").unwrap_err()));
+        assert!(guest_format(&Value::Null, "a").is_err());
+    }
+
+    /// Girişsiz şarkı da bir saniyeden kısa sürede ve tam olarak gelmeli; yt-dlp ve Node
+    /// kullanılmadan.
+    #[test]
+    #[ignore = "internet ister"]
+    fn guest_route_is_fast_and_complete() {
+        let agent = crate::http_agent();
+        let login = std::sync::Arc::new(crate::login::Keeper::new(None));
+        let client = Client::new(agent.clone(), login, true);
+        // Resmi şarkı, uzun şarkı ve kullanıcı yüklemesi.
+        for id in ["qe8Q7mjxjig", "4D7u5KF7SP8", "hQfhk3VH8tE"] {
+            let started = std::time::Instant::now();
+            let info = resolve(id, &client, Source::Guest).unwrap();
+            let address = started.elapsed();
+            assert_eq!(info.source, Source::Guest, "{id}");
+            let (kbps, loudness) = (info.kbps, info.loudness);
+            let download = crate::stream::Download::start(agent.clone(), info).unwrap();
+            while download.progress() == 0.0 && download.error().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let first = started.elapsed();
+            println!("{id}: adres {address:.2?}, ilk ses {first:.2?}, {kbps:?} kbps, {loudness:?} LUFS");
+            while download.progress() < 1.0 && started.elapsed().as_secs() < 25 {
+                assert_eq!(download.error(), None, "{id}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(download.progress(), 1.0, "{id}");
+            assert!(first.as_secs() < 2, "{id}");
+        }
+    }
+
+    #[test]
     fn builds_the_fallback_server_address() {
         let url = "https://rr1---sn-yakin.googlevideo.com/videoplayback?id=1&mn=sn-yakin%2Csn-uzak&fvip=3";
         assert_eq!(
@@ -416,7 +502,7 @@ mod tests {
     #[ignore = "Premium girişi ister"]
     fn which_formats_exist() {
         let login = std::sync::Arc::new(crate::login::Keeper::new(Session::load()));
-        let client = Client { agent: crate::http_agent(), login, high_quality: true };
+        let client = Client::new(crate::http_agent(), login, true);
         solver::prepare(&client.agent);
         let timestamp = solver::ready().unwrap().timestamp;
         println!("Premium: {:?}", has_premium(&client));

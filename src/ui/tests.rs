@@ -507,34 +507,76 @@ fn resim_ayarlar() {
         stage.shot("oynatma");
         go(&mut stage, Action::Dialog(Some(Panel::Program)));
         stage.shot("uygulama");
+        stage.app.mending.missing = vec![crate::repair::Tool::YtDlp, crate::repair::Tool::Node];
         stage.app.settings.discord = true;
+        stage.app.discord_status = crate::discord::Status::Closed;
         stage.shot("uygulama-discord");
-        stage.app.settings.discord_app = "123456789012345678".into();
-        stage.app.discord_status = crate::discord::Status::Connected;
-        stage.shot("uygulama-bagli");
+        stage.app.renewing.state = crate::app::Renewal::Ready("0.3.0".into());
+        stage.app.renewing.notice = true;
+        stage.shot("uygulama-yeni");
+        go(&mut stage, Action::Dialog(None));
+        stage.shot("yeni-surum");
     }
 }
 
-/// Discord numarası hem tek tek yazılınca hem yapıştırılınca girmeli.
+/// Kutuya yapıştırılan bağlantı: kartı çıkmalı, Enter şarkıyı çalmalı, listenin ve
+/// sanatçının sayfasını açmalı.
 #[test]
-#[ignore = "ayar dosyası yazar"]
-fn numara_yazilabiliyor() {
-    let mut stage = Stage::new("numara", DESKTOP, |s| (s.discord, s.discord_app) = (true, String::new()));
-    go(&mut stage, Action::Dialog(Some(Panel::Program)));
-    for _ in 0..5 {
+#[ignore = "internet, ses aygıtı ve TINI_DATA ister"]
+fn resim_baglanti() {
+    trial_folder();
+    let mut stage = Stage::new("baglanti", DESKTOP, |s| (s.theme, s.autoplay) = (Theme::Dark, false));
+    stage.settle();
+    stage.shot("bos");
+    let paste = |stage: &mut Stage, link: &str| {
+        stage.app.query.clear();
+        stage.click(pos2(500.0, 32.0), PointerButton::Primary);
+        stage.events.push(Event::Paste(link.into()));
         stage.frame();
-    }
-    stage.click(pos2(745.0, 602.0), PointerButton::Primary);
-    for digit in "12345".chars() {
-        stage.events.push(Event::Text(digit.into()));
         stage.frame();
+        assert_eq!(stage.app.query, link);
+    };
+    let enter = |stage: &mut Stage| {
+        for pressed in [true, false] {
+            let modifiers = egui::Modifiers::NONE;
+            let key = egui::Key::Enter;
+            stage.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            stage.frame();
+        }
         stage.frame();
-    }
-    assert_eq!(stage.app.settings.discord_app, "12345");
-    stage.events.push(Event::Paste(" 67890 ".into()));
-    stage.frame();
-    stage.frame();
-    assert_eq!(stage.app.settings.discord_app, "1234567890");
+    };
+    let list = "PLexq5cxhVyKITAzYcI7dRChk6K2P0NfMw";
+    paste(&mut stage, &format!("https://music.youtube.com/watch?v=4D7u5KF7SP8&list={list}"));
+    stage.wait("kart", |app| app.suggestions.list.len() == 2);
+    frames(&mut stage, 0.5);
+    stage.shot("sarki");
+    enter(&mut stage);
+    assert_eq!(stage.app.current_track().map(|track| track.id.as_str()), Some("4D7u5KF7SP8"));
+    stage.wait("ses", |app| matches!(app.phase, Phase::Playing | Phase::Failed(_)));
+    assert_eq!(stage.app.phase, Phase::Playing);
+
+    // Kart daha gelmeden Enter.
+    paste(&mut stage, &format!("https://www.youtube.com/playlist?list={list}"));
+    enter(&mut stage);
+    assert!(stage.app.suggestions.is_reading_link());
+    stage.wait("liste", |app| matches!(&app.page().body, Body::List { tracks, .. } if tracks.len() > 90));
+    stage.shot("liste");
+    paste(&mut stage, "https://www.youtube.com/@tarkan");
+    stage.wait("kart", |app| matches!(&app.suggestions.list[..], [crate::api::Suggestion::Card(card)] if card.is_artist()));
+    frames(&mut stage, 0.5);
+    stage.shot("sanatci-karti");
+    enter(&mut stage);
+    stage.wait("sanatçı", |app| matches!(&app.page().body, Body::Feed { feed, .. } if feed.header.is_some()));
+    frames(&mut stage, 0.5);
+    stage.shot("sanatci");
+    paste(&mut stage, "https://open.spotify.com/track/1");
+    enter(&mut stage);
+    stage.wait("uyarı", |app| app.toast.is_some());
+    stage.shot("yabanci");
+
+    let mut narrow = Stage::new("baglanti-dar", vec2(980.0, 560.0), |s| (s.theme, s.autoplay) = (Theme::Light, false));
+    narrow.settle();
+    narrow.shot("bos");
 }
 
 /// Çeviri e-postası tuşla da yapıştırarak da yazılmalı.
@@ -1462,31 +1504,52 @@ fn resim_ceviri() {
 #[ignore = "internet, kurulu yt-dlp ve Node, TINI_DATA ister"]
 fn resim_ilk_acilis() {
     use crate::app::Repair;
-    use crate::repair::{Tool, tests::publish};
+    use crate::repair::{Tool, tests::{LOCAL, out_of_reach, publish}};
     let folder = trial_folder();
     for name in ["yt-dlp", "node"] {
         let _ = std::fs::remove_dir_all(folder.join(name));
     }
-    let mut stage = Stage::new("ilk", DESKTOP, |s| (s.theme, s.autoplay) = (Theme::Dark, false));
-    let track = songs(&mut stage, "tarkan").remove(4); // en üsttekini Tını önden hazırlıyor
     let tools = [Tool::YtDlp, Tool::Node];
     let packages = tools.map(|tool| publish(tool, &folder, |_| ()));
-    // İlk seferde internet yok: ne olduğu yazmalı, düğmesi yeniden denemeli.
-    stage.app.set_up_from(tools.to_vec(), |_, _| Err("nodejs.org adresine ulaşılamadı".into()));
-    stage.wait("hata", |app| matches!(app.mending.state, Repair::Failed(_)));
-    assert!(stage.app.mending.notice && stage.app.mending.missing == tools);
-    let start = Instant::now();
-    stage.app.set_up_from(tools.to_vec(), move |_, tool| Ok(packages[tool as usize].clone()));
-    frames(&mut stage, 0.3);
-    go(&mut stage, Action::Play(track));
-    stage.shot("iniyor");
-    while matches!(stage.app.mending.state, Repair::Working(_)) && start.elapsed().as_secs() < 60 {
-        let own = tools.iter().all(|tool| tool.own(&folder).is_some());
-        assert!(own || stage.app.phase == Phase::Loading, "şarkı hazırlığı beklemedi: {:?}", stage.app.phase);
-        frames(&mut stage, 0.2);
+    *LOCAL.lock().unwrap() = tools.into_iter().zip(packages.iter().map(out_of_reach)).collect();
+    // Bu bilgisayardaki yt-dlp ve Node görünmesin. Süreçte bizden başka test yok.
+    unsafe {
+        std::env::set_var("PATH", r"C:\Windows\System32");
+        std::env::set_var("LOCALAPPDATA", &folder);
     }
+    let mut stage = Stage::new("ilk", DESKTOP, |s| (s.theme, s.autoplay) = (Theme::Dark, false));
+    let mut tracks = songs(&mut stage, "tarkan");
+    let sounds = |app: &App| matches!(app.phase, Phase::Playing | Phase::Failed(_));
+
+    // Girişsiz şarkı bir şey kurulmadan, hemen çalmalı. En üsttekini Tını önden hazırlıyor.
+    let start = Instant::now();
+    go(&mut stage, Action::Play(tracks.remove(4)));
+    while !sounds(&stage.app) && start.elapsed().as_secs() < 30 {
+        frames(&mut stage, 0.01);
+    }
+    println!("ilk açılışta ilk ses {:.2} sn, {:?} kbps", start.elapsed().as_secs_f32(), stage.app.kbps);
+    assert_eq!(stage.app.phase, Phase::Playing);
+    assert!(start.elapsed().as_secs_f32() < 3.0);
+    assert_eq!(stage.app.mending.missing, tools, "eksikler fark edilmedi");
+    assert!(matches!(stage.app.mending.state, Repair::Idle) && !stage.app.mending.notice);
+    stage.shot("hemen");
+
+    // O yol kapanırsa eksikler kurulmalı. Önce internet yok: ne olduğu yazmalı.
+    stage.app.distrust_guest_route();
+    go(&mut stage, Action::Play(tracks.remove(4)));
+    stage.wait("hata", |app| matches!(app.mending.state, Repair::Failed(_)));
+    assert!(stage.app.mending.notice && matches!(stage.app.phase, Phase::Failed(_)));
+    stage.shot("yarim");
+    // Yeniden denenince şarkı, hazırlık bitince kendiliğinden başlamalı.
+    *LOCAL.lock().unwrap() = tools.into_iter().zip(packages).collect();
+    let start = Instant::now();
+    go(&mut stage, Action::Update);
+    go(&mut stage, Action::Toggle);
+    assert!(matches!(stage.app.mending.state, Repair::Working(_)));
+    stage.shot("iniyor");
+    stage.wait("hazırlık", |app| !matches!(app.mending.state, Repair::Working(_)));
     println!("hazırlık {:.1} sn", start.elapsed().as_secs_f32());
-    stage.wait("ses", |app| matches!(app.phase, Phase::Playing | Phase::Failed(_)));
+    stage.wait("ses", sounds);
     println!("ilk ses {:.1} sn", start.elapsed().as_secs_f32());
     assert_eq!(stage.app.phase, Phase::Playing);
     assert!(tools.iter().all(|tool| tool.own(&folder).is_some()));

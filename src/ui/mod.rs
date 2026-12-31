@@ -136,7 +136,7 @@ impl App {
             let area = Rect::from_min_max(min, window.max);
             region(ui, "player", area, |ui| self.player_bar(ui, &mut actions));
         }
-        self.repair_notice(ui, middle, &mut actions);
+        self.notices(ui, middle, &mut actions);
         self.toast_view(ui, middle);
         window_edges(ui, window);
         self.dialog_view(ui, &mut actions);

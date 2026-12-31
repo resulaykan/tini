@@ -1,7 +1,7 @@
 //! Şarkının adresini aramaya hangi yoldan başlanacağı.
 //!
-//! Hızlı yolun adresleri Premium olmayan hesaba açılmayabiliyor. Bunu bir kez gördükten
-//! sonra her şarkıda yeniden denemek birkaç saniyeyi boşa harcıyor.
+//! Girişli yollar yalnızca Premium hesapta işe yarıyor; öbürlerinde her şarkıda önce onları
+//! denemek birkaç saniyeyi boşa harcardı.
 
 use std::time::{Duration, Instant};
 
@@ -10,28 +10,37 @@ use crate::resolver::{Source, StreamInfo, is_robot_check};
 /// YouTube girişsiz istekleri geri çevirmeye başlayınca, kullanıcı istemeden bu kadar
 /// süre yeni istek atılmaz. Üstelemek engeli uzatır.
 const REST: Duration = Duration::from_secs(10 * 60);
+/// Kendi girişsiz isteğimizin adresleri bu kadar kez açılmazsa hep yt-dlp'ye sorulur.
+const PATIENCE: u32 = 2;
 
 #[derive(Default)]
 pub(super) struct Route {
-    /// Bundan öncekiler bu hesapta işe yaramıyor.
-    first: Option<Source>,
+    /// Girişsiz adresimiz kaç kez açılmadı?
+    refusals: u32,
     resting: Option<Instant>,
 }
 
 impl Route {
-    pub(super) fn start(&self, from: Source) -> Source {
-        self.first.filter(|&first| first > from).unwrap_or(from)
+    /// `premium`: `None` ise bilinmiyor.
+    pub(super) fn start(&self, from: Source, premium: Option<bool>) -> Source {
+        match premium {
+            Some(false) if self.refusals >= PATIENCE => Source::Anonymous,
+            Some(false) => from.max(Source::Guest),
+            _ => from,
+        }
+    }
+
+    /// Girişsiz isteğimiz işe yaramıyormuş gibi.
+    #[cfg(test)]
+    pub(super) fn without_guest() -> Self {
+        Self { refusals: PATIENCE, resting: None }
     }
 
     /// `source` yolundan gelen adres çalışmadı; sırada ne var?
-    /// `refused`: ağ hatası değil, YouTube vermedi. `premium`: `None` ise bilinmiyor.
+    /// `refused`: ağ hatası değil, YouTube vermedi.
     pub(super) fn next(&mut self, source: Source, refused: bool, premium: Option<bool>) -> Option<Source> {
-        if refused && premium == Some(false) && source < Source::Anonymous {
-            // yt-dlp'nin girişli yolu da aynı kapıyı çalıyor, onu da atla.
-            self.first = Some(Source::Anonymous);
-            return self.first;
-        }
-        source.next()
+        self.refusals += u32::from(refused && source == Source::Guest);
+        source.next().map(|next| self.start(next, premium))
     }
 
     pub(super) fn heard(&mut self, outcome: &Result<StreamInfo, String>) {
@@ -53,20 +62,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_free_account_skips_the_locked_routes() {
+    fn without_premium_the_locked_routes_are_skipped() {
+        let free = Some(false);
         let mut route = Route::default();
-        assert_eq!(route.start(Source::Direct), Source::Direct);
-        assert_eq!(route.next(Source::Direct, true, Some(false)), Some(Source::Anonymous));
-        assert_eq!(route.start(Source::Direct), Source::Anonymous);
-        assert_eq!(route.next(Source::Anonymous, true, Some(false)), None);
+        assert_eq!(route.start(Source::Direct, free), Source::Guest);
+        assert_eq!(route.next(Source::Direct, true, free), Some(Source::Guest));
+        assert_eq!(route.next(Source::Guest, true, free), Some(Source::Anonymous));
+        assert_eq!(route.start(Source::Direct, free), Source::Guest); // bir kez olabilir
+        assert_eq!(route.next(Source::Guest, true, free), Some(Source::Anonymous));
+        assert_eq!(route.start(Source::Direct, free), Source::Anonymous);
+        assert_eq!(route.next(Source::Anonymous, true, free), None);
     }
 
     #[test]
-    fn premium_and_network_trouble_go_one_step_at_a_time() {
-        for (refused, premium) in [(true, Some(true)), (true, None), (false, Some(false))] {
+    fn premium_goes_one_step_at_a_time() {
+        for premium in [Some(true), None] {
             let mut route = Route::default();
-            assert_eq!(route.next(Source::Direct, refused, premium), Some(Source::SignedIn));
-            assert_eq!(route.start(Source::Direct), Source::Direct);
+            for _ in 0..3 {
+                assert_eq!(route.next(Source::Direct, true, premium), Some(Source::SignedIn));
+                assert_eq!(route.next(Source::SignedIn, true, premium), Some(Source::Guest));
+                assert_eq!(route.next(Source::Guest, true, premium), Some(Source::Anonymous));
+            }
+            assert_eq!(route.start(Source::Direct, premium), Source::Direct);
         }
     }
 

@@ -14,6 +14,7 @@ mod fonts;
 mod gpu;
 mod icons;
 mod limiter;
+mod links;
 mod login;
 mod loudness;
 mod lyrics;
@@ -37,6 +38,7 @@ mod theme;
 mod translate;
 mod tray;
 mod ui;
+mod update;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -48,6 +50,13 @@ fn main() -> ExitCode {
     if let Some(flag) = args.next_if(|arg| [login::FLAG, login::QUIET_FLAG].contains(&arg.as_str())) {
         let Some(profile) = args.next() else { return ExitCode::FAILURE };
         return login::run(profile.into(), flag == login::QUIET_FLAG);
+    }
+    if args.next_if_eq(update::TELL_VERSION).is_some() {
+        println!("{}", update::VERSION);
+        return ExitCode::SUCCESS;
+    }
+    if args.next_if_eq(update::RESTARTED).is_some() {
+        update::wait_for_old();
     }
     let quiet = args.next_if_eq(autostart::QUIET).is_some();
     if quiet && tray::is_running() {

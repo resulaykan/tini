@@ -8,7 +8,6 @@ use egui::{
 use super::widgets::*;
 use crate::api::Suggestion;
 use crate::app::{Action, App, Body};
-use crate::feed::Target;
 use crate::fonts;
 use crate::icons;
 use crate::theme::colors;
@@ -54,7 +53,7 @@ impl App {
         );
         let edit = TextEdit::singleline(&mut self.query)
             .id(id)
-            .hint_text(RichText::new("Şarkı, albüm, sanatçı arayın").color(c.muted))
+            .hint_text(RichText::new("Şarkı, albüm, sanatçı arayın ya da bağlantı yapıştırın").color(c.muted))
             .font(fonts::regular(15.0))
             .frame(Frame::NONE)
             .align(Align2::LEFT_CENTER)
@@ -73,7 +72,7 @@ impl App {
             });
             if enter {
                 let picked = self.look.dropdown.picked.and_then(|i| self.suggestions.list.get(i));
-                actions.push(picked.map_or(Action::Search, choose));
+                actions.push(picked.map_or(Action::Search, Action::from));
             }
             if enter || leave {
                 self.look.dropdown.open = false;
@@ -81,7 +80,8 @@ impl App {
         }
 
         let page = self.page();
-        let searching = page.loading && matches!(page.body, Body::Search { .. });
+        let searching = page.loading && matches!(page.body, Body::Search { .. })
+            || self.suggestions.is_reading_link();
         let end = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(28.0, 28.0));
         if searching {
             spinner(ui, end.center(), 16.0, c.muted);
@@ -132,7 +132,7 @@ impl App {
                 hover_ground(ui, row, &item, picked == Some(i), 6);
                 suggestion_row(ui, &mut kit, row, suggestion);
                 if item.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    chosen = Some(choose(suggestion));
+                    chosen = Some(Action::from(*suggestion));
                 }
             }
         });
@@ -172,15 +172,5 @@ fn suggestion_row(ui: &Ui, kit: &mut Kit<'_>, row: Rect, suggestion: &Suggestion
             let about = line(ui, &card.subtitle, fonts::regular(13.0), c.muted, width);
             ui.painter().galley(pos2(left, row.top() + 29.0), about, c.muted);
         }
-    }
-}
-
-fn choose(suggestion: &Suggestion) -> Action {
-    match suggestion {
-        Suggestion::Query { text, .. } => Action::SearchFor(text.clone()),
-        Suggestion::Card(card) => match &card.target {
-            Target::Song(track) => Action::Play(track.clone()),
-            target => Action::Open(target.clone()),
-        },
     }
 }

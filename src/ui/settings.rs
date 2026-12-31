@@ -288,7 +288,6 @@ impl App {
     }
 
     fn program_panel(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let c = colors();
         let now = &self.settings;
         let about = "Pencereyi kapatınca müzik sürer, Tını saatin yanındaki simgede bekler. Tamamen \
                      kapatmak için simgeye sağ tıklayıp “Çık” de.";
@@ -305,49 +304,20 @@ impl App {
         if option(ui, "Windows açılınca başla", about, self.autostart) {
             actions.push(Action::Autostart(!self.autostart));
         }
-        ui.add_space(8.0);
-        self.repair_row(ui, actions);
-        ui.add_space(8.0);
-        let about = "Çalan şarkı, profilinde “Dinliyor” olarak görünür. Kimlerin göreceğini \
-                     Discord'daki etkinlik ayarın belirler.";
-        if option(ui, "Discord'da göster", about, now.discord) {
+        let about = match &self.discord_status {
+            discord::Status::Closed if now.discord => "Discord şu an kapalı; açılınca çalan şarkı profilinde görünür.".into(),
+            discord::Status::Refused(why) if now.discord => format!("Discord kabul etmedi: {why}"),
+            _ => "Çalan şarkı, profilinde “Dinliyor” olarak görünür. Kimlerin göreceğini \
+                  Discord'daki etkinlik ayarın belirler."
+                .to_owned(),
+        };
+        if option(ui, "Discord'da göster", &about, now.discord) {
             actions.push(Action::Change(Settings { discord: !now.discord, ..now.clone() }));
         }
-        if !now.discord {
-            return;
-        }
-        ui.add_space(4.0);
-        note(
-            ui,
-            "Bir kez ayarlaman gerekiyor: Discord'un sayfasında “New Application” ile Tını adında \
-             bir uygulama aç, oradaki “Application ID” numarasını buraya yapıştır.",
-        );
-        ui.add_space(12.0);
-
-        let mut id = now.discord_app.clone();
-        text_field(ui, "Application ID", &mut id, 1, false);
-        id.retain(|c| c.is_ascii_digit());
-        id.truncate(20);
-        let valid = discord::is_valid(&id);
-        if id != now.discord_app {
-            actions.push(Action::Change(Settings { discord_app: id, ..now.clone() }));
-        }
-
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
-        let (clicked, button) =
-            outlined(ui, row.right_center(), Align2::RIGHT_CENTER, "Discord sayfasını aç");
-        if clicked {
-            actions.push(Action::Browse(discord::PORTAL));
-        }
-        let (color, text) = match &self.discord_status {
-            _ if now.discord_app.is_empty() => return,
-            _ if !valid => (c.error, "Numara 17-20 haneli olmalı".to_owned()),
-            discord::Status::Searching => (c.over(110), "Şarkı çalınca bağlanacak".to_owned()),
-            discord::Status::Connected => (GOOD, "Bağlandı".to_owned()),
-            discord::Status::Closed => (c.over(110), "Discord açık değil".to_owned()),
-            discord::Status::Refused(why) => (c.error, format!("Discord kabul etmedi: {why}")),
-        };
-        status(ui, row.with_max_x(row.right() - button - 20.0), color, &text);
+        ui.add_space(8.0);
+        self.repair_row(ui, actions);
+        ui.add_space(16.0);
+        self.renewal_row(ui, actions);
     }
 
     fn performance_panel(&self, ui: &mut Ui, actions: &mut Vec<Action>) {

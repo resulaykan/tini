@@ -12,6 +12,7 @@ Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi.
   istersen Türkçesi (sözlerin sağ altındaki düğme)
 - Çalma sırası (sürükle, temizle, liste olarak kaydet), radyo ve havaları, otomatik çalma, tekrar
 - Arama önerileri, karışık arama, podcast'ler, şarkı jeneriği, bağlantı kopyalama
+- Arama kutusuna YouTube ya da YouTube Music bağlantısı yapıştırma: şarkı, liste, albüm, sanatçı
 - Çaldıklarını YouTube geçmişine işler (Ayarlar > Oynatma'dan kapanır)
 - Klavyenin medya tuşları ve Windows'un ses göstergesinde şarkı bilgisi
 - Sesin çıkacağı aygıtı seçme: Tını kulaklıktan, oyun hoparlörden (Ayarlar > Ses)
@@ -27,16 +28,18 @@ Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi.
 - Saatin yanındaki simgenin kendi menüsü: çalan şarkı, kapağı ve düğmeleri
 - Pencere kapanınca saatin yanında çalışmaya devam etme, Windows'la birlikte başlama, çalan
   şarkıyı Discord'da gösterme (Ayarlar > Uygulama)
+- Yeni sürümünü GitHub'dan kendisi çekip kurma
 - Koyu ve açık tema; "Otomatik" Windows'un seçimini izler. Altı vurgu rengi
 - İstersen donanım hızlandırma (Direct3D 11)
 
 ## Gerekenler
 
 - Derlemek için: Rust ve Visual Studio C++ derleme araçları
-- Çalıştırmak için: 64 bit Windows 10 ya da 11. yt-dlp ve Node.js yoksa Tını ilk açılışta kendisi kurar.
+- Çalıştırmak için: 64 bit Windows 10 ya da 11. Girişsiz dinlemeye başka bir şey gerekmez. Google ile
+  giriş yapınca yt-dlp ve Node.js de gerekir; yoksa Tını kendisi kurar.
 
-YouTube bir şey değiştirince şarkılar açılmayabilir ya da ~4 saniyede açılabilir; düzeltmesi yt-dlp'nin
-yeni sürümüyle gelir. Tını bunu fark edince yenisi çıkmış mı diye bakar, çıkmışsa üstte "Güncelle"
+YouTube bir şey değiştirince 256 kbps şarkılar açılmayabilir ya da ~4 saniyede açılabilir; düzeltmesi
+yt-dlp'nin yeni sürümüyle gelir. Tını bunu fark edince yenisi çıkmış mı diye bakar, çıkmışsa üstte "Güncelle"
 düğmesi gösterir. Kendin bakmak için: Ayarlar > Uygulama > Şarkı bulucu.
 
 ### Başka bir bilgisayara göndermek
@@ -45,19 +48,32 @@ düğmesi gösterir. Kendin bakmak için: Ayarlar > Uygulama > Şarkı bulucu.
 dosya yeter; kurulum yok, Visual C++ dosyaları içinde. Hesabın, ayarların ve dinleme geçmişin exe'de
 değil `%LOCALAPPDATA%\Tini` klasöründe durduğu için onlar gitmez.
 
-- İlk açılışta yt-dlp GitHub'dan, Node.js nodejs.org'dan iner (toplam ~65 MB) ve aynı klasöre açılır;
-  bilgisayarda zaten varsa inmez. O sırada bir şarkıya basılırsa hazırlık bitince kendiliğinden başlar.
+- Girişsiz dinleyen hiçbir şey indirmez, ilk şarkı hemen başlar. Google ile giriş yapılınca yt-dlp
+  GitHub'dan, Node.js nodejs.org'dan iner (toplam ~65 MB) ve aynı klasöre açılır; bilgisayarda zaten
+  varsa inmez. O sırada şarkılar 128 kbps çalar, bitince 256'ya geçer (Premium varsa).
+- Girişsiz yol bir gün kapanırsa bu iki program o zaman iner; basılan şarkı bitince başlar.
 - Dosya imzalı olmadığı için Windows ilk seferde "Kişisel bilgisayarınızı korudu" diyebilir: Ek bilgi >
   Yine de çalıştır.
 - Google girişi WebView2 istiyor; Windows 11'de hep, güncel Windows 10'da çoğunlukla kuruludur.
 - Kaldırmak için exe'yi ve `%LOCALAPPDATA%\Tini` klasörünü silmek yeter ("Windows açılınca başla"
   açıksa önce kapatılmalı).
 
+### Yeni sürüm yayımlamak
+
+`Cargo.toml` içindeki `version` satırını büyüt, sonra:
+`powershell -ExecutionPolicy Bypass -File yayimla.ps1 -Not "Neler değişti"`. Betik paketi hazırlar ve
+herkese açık `tini-indir` deposuna koyar; kod bu gizli depoda kalır.
+
+Açık olan her Tını, başladıktan 20 saniye sonra ve 6 saatte bir oraya bakar. Yenisi varsa exe'nin
+yanına indirir, GitHub'ın yazdığı SHA-256 özetiyle karşılaştırır, çalıştığını dener ve eskisinin
+yerine koyar. Müzik kesilmez; üstte "Yeniden başlat" düğmesi çıkar, basılmazsa bir sonraki açılışta
+yenisi başlar. Kendin bakmak için: Ayarlar > Uygulama, en alttaki satır.
+
 ### Anında çalma için: yt-dlp klasörü
 
 Ayarlar > Uygulama > Şarkı bulucu'daki düğme yt-dlp'nin GitHub sayfasındaki `yt-dlp_win.zip` paketini
-`%LOCALAPPDATA%\Tini\yt-dlp\` içine kurar. Tını'nın hızlı yolu bu klasördeki çözücü betiğini
-kullanıyor; klasör yoksa her şey yine çalışır ama yeni şarkılar ~4 saniyede açılır.
+`%LOCALAPPDATA%\Tini\yt-dlp\` içine kurar. 256 kbps'in hızlı yolu bu klasördeki çözücü betiğini
+kullanıyor; klasör yoksa her şey yine çalışır ama 256 kbps şarkılar ~4 saniyede açılır.
 
 Paket yalnızca yt-dlp'nin resmi adresinden iner, yayımlanan SHA-256 özetiyle karşılaştırılır ve
 çalıştığı denenir. Bunlardan biri tutmazsa eski kopya olduğu gibi kalır.
@@ -65,16 +81,18 @@ Paket yalnızca yt-dlp'nin resmi adresinden iner, yayımlanan SHA-256 özetiyle 
 ## Şarkılar nasıl anında başlıyor?
 
 1. **Adresi kendimiz soruyoruz (~0,3 sn).** yt-dlp her şarkıda YouTube'un sayfasını ve oynatıcı
-   kodunu baştan işliyor (~4 sn). `solver.rs` ortak kısmı günde bir kez hazırlayıp dosyaya
-   yazıyor, `resolver.rs` şarkı başına tek istek atıyor. Bunun için Premium girişi gerekiyor.
+   kodunu baştan işliyor (~4 sn). `resolver.rs` şarkı başına tek istek atıyor. 256 kbps'in adresi
+   karıştırılmış geliyor; onu çözen programı `solver.rs` günde bir kez hazırlıyor.
+   128 kbps için YouTube'un adresi karıştırmadan verdiği uygulama türüyle soruyoruz: giriş, yt-dlp ve
+   Node istemiyor, adres ~0,1 saniyede geliyor (yt-dlp aynı işi ~10 saniyede bitiriyordu).
 2. **Tıklamadan önce hazırlıyoruz.** Farenin üstünde durduğu şarkının, sıradakinin, listedeki
    ilk şarkının ve en üstteki arama sonucunun ilk ~10 saniyesi önceden iniyor. Tıklayınca ağ
    beklenmiyor.
-3. **Bozulursa yavaşlıyor, durmuyor.** Hızlı yolun adresi reddedilirse sırayla yt-dlp girişli ve
-   girişsiz deneniyor, çözücü de arkada baştan hazırlanıyor.
-4. **Premium yoksa boşuna denemiyor.** Hızlı yolun adresi o hesaba bir kez açılmazsa sonraki
-   şarkılarda doğrudan girişsiz yola geçiliyor (`app/route.rs`). YouTube girişsiz istekleri geri
-   çevirmeye başlarsa Tını 10 dakika kendiliğinden istek atmıyor.
+3. **Bozulursa yavaşlıyor, durmuyor.** 256 kbps'in hızlı yolu reddedilirse sırayla girişli yt-dlp,
+   kendi girişsiz isteğimiz ve girişsiz yt-dlp deneniyor, çözücü de arkada baştan hazırlanıyor.
+4. **Premium yoksa boşuna denemiyor.** 256 kbps açılmayan hesapta doğrudan girişsiz yoldan
+   başlanıyor (`app/route.rs`). YouTube girişsiz istekleri geri çevirmeye başlarsa Tını 10 dakika
+   kendiliğinden istek atmıyor.
 
 ## Kullanım
 
@@ -144,9 +162,8 @@ saklanır, ikinci kez sorulmaz.
 **Sana özel karışıklar** dinleme istatistiklerinden bilgisayarında hesaplanır. Bir karışık en az beş
 şarkı bulunca belirir, dinledikçe çoğalır.
 
-**Discord'da göster** için bir kez Discord'un geliştirici sayfasında uygulama açman gerekiyor
-(<https://discord.com/developers/applications> > New Application). Adını "Tını" koy, "Application
-ID" numarasını ayarlara yapıştır. Tını şarkının adını, sanatçısını, kapağının adresini ve YouTube
+**Discord'da göster** kapalı gelir, açmak yeter; Tını'nın Discord'daki kimliği programın içinde
+(`discord.rs`). Tını şarkının adını, sanatçısını, kapağının adresini ve YouTube
 Music bağlantısını bilgisayarındaki Discord uygulamasına verir; Discord bunları profilini
 görebilenlere gösterir. Duraklatınca profilden kalkar.
 
@@ -194,9 +211,11 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `parse.rs` | Gelen JSON'u okuma | `Option`, özyineleme, yineleyiciler |
 | `lyrics.rs` | Zamanlı şarkı sözleri | İkili arama (`partition_point`) |
 | `translate.rs` | Sözlerin Türkçesi | Dış bir servisi sınırlarıyla kullanma, önbellek |
+| `links.rs` | Yapıştırılan bağlantıyı okuma | Yazı dilimleri, `split_once`, `match` |
 | `resolver.rs` | Ses adresini bulma: doğrudan, olmazsa yt-dlp ile | Yedekli tasarım, hata yönetimi |
 | `solver.rs` | YouTube'un karıştırdığı adresi çözen küçük Node programı | Süreçlerle konuşma, `static` + `Mutex` |
 | `repair.rs` | yt-dlp ile Node'u kurma, yt-dlp'yi güncelleme | Özet doğrulama, yarıda kalsa da bozulmayan kurulum |
+| `update.rs` | Tını'nın yeni sürümünü kurma | Çalışan bir exe'yi değiştirme |
 | `login.rs` | Giriş penceresi, oturumu yenileme | Ayrı süreç, `Arc` + `Mutex` ile paylaşma |
 | `media.rs` | Klavyenin medya tuşları | WinRT, geri çağırma (callback) |
 | `tray.rs` | Saatin yanındaki simge, uygulamanın tek kopya çalışması | Win32 penceresi, `thread_local` |
@@ -215,7 +234,8 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `app/listening.rs` | Kaldığın yer, dinleme sayacı, uyku zamanlayıcı | Zamanla ilgili durum, `Instant` |
 | `app/waking.rs` | Alarm çalınca olanlar | Yedek plan, sesi yavaşça açma |
 | `app/route.rs` | Adresi aramaya hangi yoldan başlanacağı | Bir kez öğrenip hatırlamak |
-| `app/mending.rs` | İlk açılış kurulumu, şarkıların yavaşladığını fark etme | Belirtiden sonuç çıkarma |
+| `app/renewing.rs` | Yeni sürümü arkada kurma, yeniden başlatma önerisi | Uzun işi arayüzü durdurmadan yürütme |
+| `app/mending.rs` | Eksikleri kurma, şarkıların yavaşladığını fark etme | Belirtiden sonuç çıkarma |
 | `alarm.rs` | Alarmın sıradaki vakti, bilgisayarı uyanık tutma | Takvim hesabı |
 | `memory.rs` | Sıranın ve pencerenin hatırlanması | Yarım kalmayan dosya yazma |
 | `stats.rs` | Dinleme günlüğü ve özetleri | `HashMap`, gruplama, takvim hesabı |
