@@ -280,6 +280,8 @@ enum Msg {
     Player(u64, Event),
     #[cfg(target_os = "macos")]
     Video(String, Result<crate::video::ResolvedVideo, String>),
+    #[cfg(target_os = "macos")]
+    VideoChecked(String, Result<crate::video::ResolvedVideo, String>),
 }
 
 /// Mesajı gönderir ve uyuyan arayüzü uyandırır.
@@ -442,6 +444,10 @@ pub struct App {
     #[cfg(target_os = "macos")]
     pub(crate) video_state: Lazy<crate::video::ResolvedVideo>,
     #[cfg(target_os = "macos")]
+    pub(crate) video_availability: crate::video::Availability,
+    #[cfg(target_os = "macos")]
+    video_prefetched: Option<crate::video::ResolvedVideo>,
+    #[cfg(target_os = "macos")]
     pub(crate) video_player: crate::video::VideoPlayer,
     #[cfg(target_os = "macos")]
     pub(crate) video_rect: Option<egui::Rect>,
@@ -590,6 +596,10 @@ impl App {
             video_theater: false,
             #[cfg(target_os = "macos")]
             video_state: Lazy::NotAsked,
+            #[cfg(target_os = "macos")]
+            video_availability: crate::video::Availability::Unknown,
+            #[cfg(target_os = "macos")]
+            video_prefetched: None,
             #[cfg(target_os = "macos")]
             video_player: crate::video::VideoPlayer::default(),
             #[cfg(target_os = "macos")]
@@ -830,8 +840,11 @@ impl App {
                 }
                 self.load_tab();
                 #[cfg(target_os = "macos")]
-                if self.player_page && self.video_mode {
-                    self.load_video();
+                if self.player_page {
+                    self.check_video_availability();
+                    if self.video_mode {
+                        self.load_video();
+                    }
                 }
             }
             Action::Tab(tab) => {
@@ -974,8 +987,11 @@ impl App {
                 self.extras = Some(extras);
                 self.load_tab();
                 #[cfg(target_os = "macos")]
-                if self.video_mode && self.player_page {
-                    self.load_video();
+                if self.player_page {
+                    self.check_video_availability();
+                    if self.video_mode {
+                        self.load_video();
+                    }
                 }
             }
             Msg::Tuned(id, outcome) if self.is_current(&id) => match outcome {
@@ -1146,7 +1162,11 @@ impl App {
                 self.receive_video(outcome);
             }
             #[cfg(target_os = "macos")]
-            Msg::Video(..) => {}
+            Msg::VideoChecked(id, outcome) if self.is_current(&id) => {
+                self.receive_video_check(outcome);
+            }
+            #[cfg(target_os = "macos")]
+            Msg::Video(..) | Msg::VideoChecked(..) => {}
         }
     }
 
@@ -1752,14 +1772,75 @@ impl App {
     fn reset_video(&mut self) {
         self.video_player.stop();
         self.video_state = Lazy::NotAsked;
+        self.video_availability = crate::video::Availability::Unknown;
+        self.video_prefetched = None;
         self.video_clip_id = None;
         self.video_clip_seconds = None;
         self.video_rect = None;
     }
 
     #[cfg(target_os = "macos")]
+    fn check_video_availability(&mut self) {
+        use crate::video::Availability;
+        if self.video_availability != Availability::Unknown {
+            return;
+        }
+        let Some(track) = self.current_track().cloned() else { return };
+        if track.video_id.is_some() || track.is_video {
+            self.video_availability = Availability::Available;
+            return;
+        }
+        // `extras` henüz gelmediyse önce onun `counterpart` / `is_video` bilgisini bekle.
+        if self.extras.is_none() && self.phase != Phase::Idle {
+            return;
+        }
+        self.video_availability = Availability::Checking;
+        let id = track.id.clone();
+        let client = self.client.clone();
+        self.outbox.run(move || Msg::VideoChecked(id, crate::video::resolve(&client, &track)));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn receive_video_check(&mut self, outcome: Result<crate::video::ResolvedVideo, String>) {
+        use crate::video::Availability;
+        match outcome {
+            Ok(resolved) => {
+                self.video_availability = Availability::Available;
+                if self.video_mode && matches!(self.video_state, Lazy::NotAsked | Lazy::Loading) {
+                    self.receive_video(Ok(resolved));
+                } else {
+                    self.video_prefetched = Some(resolved);
+                }
+            }
+            Err(_) => {
+                self.video_availability = Availability::Unavailable;
+                self.video_prefetched = None;
+                if self.video_mode {
+                    self.video_mode = false;
+                    self.video_theater = false;
+                    self.video_player.stop();
+                    self.video_state = Lazy::NotAsked;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn load_video(&mut self) {
         if !self.video_mode || !self.player_page || !matches!(self.video_state, Lazy::NotAsked) {
+            return;
+        }
+        if self.video_availability == crate::video::Availability::Unavailable {
+            self.video_mode = false;
+            self.video_theater = false;
+            return;
+        }
+        if let Some(prefetched) = self.video_prefetched.take() {
+            self.receive_video(Ok(prefetched));
+            return;
+        }
+        if self.video_availability == crate::video::Availability::Checking {
+            self.video_state = Lazy::Loading;
             return;
         }
         let Some(track) = self.current_track().cloned() else { return };
@@ -1772,6 +1853,9 @@ impl App {
     #[cfg(target_os = "macos")]
     fn set_video_mode(&mut self, on: bool) {
         if self.video_mode == on {
+            return;
+        }
+        if on && self.video_availability != crate::video::Availability::Available {
             return;
         }
         self.video_mode = on;
@@ -1801,6 +1885,7 @@ impl App {
     fn receive_video(&mut self, outcome: Result<crate::video::ResolvedVideo, String>) {
         match outcome {
             Ok(resolved) => {
+                self.video_availability = crate::video::Availability::Available;
                 let pos = self.position();
                 let start = match resolved.seconds {
                     Some(s) if pos >= f64::from(s) - 2.0 => 0.0,
@@ -1819,12 +1904,19 @@ impl App {
                 }
                 self.video_state = Lazy::Ready(resolved);
             }
+            Err(e) if e == crate::video::NO_VIDEO => {
+                self.video_availability = crate::video::Availability::Unavailable;
+                self.video_mode = false;
+                self.video_theater = false;
+                self.video_player.stop();
+                self.video_state = Lazy::NotAsked;
+            }
             Err(e) => self.video_state = Lazy::Missing(e),
         }
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn sync_video(&self, can_show: bool) {
+    pub(crate) fn sync_video(&self, can_show: bool, cutout: Option<egui::Rect>) {
         let ready = matches!(self.video_state, Lazy::Ready(_));
         let playing = self.phase == Phase::Playing;
         let audio_secs = match self.scrub {
@@ -1834,6 +1926,7 @@ impl App {
         self.video_player.sync(
             can_show && ready,
             self.video_rect,
+            cutout,
             playing && self.scrub.is_none(),
             audio_secs,
             self.settings.speed,
@@ -1875,6 +1968,10 @@ impl App {
         self.current = Some(index);
         self.scrub = None;
         (self.resume_at, self.continues) = (None, false);
+        #[cfg(target_os = "macos")]
+        if self.player_page {
+            self.check_video_availability();
+        }
     }
 
     /// Bu adresten çalıyoruz.
@@ -2282,6 +2379,7 @@ fn complete(track: &mut Track, full: &Track) {
     fill(&mut track.seconds, &full.seconds);
     fill(&mut track.saved, &full.saved);
     fill(&mut track.video_id, &full.video_id);
+    track.is_video |= full.is_video;
 }
 
 /// Fisher-Yates karıştırması.
@@ -2315,7 +2413,7 @@ impl Screen for App {
         self.share();
         #[cfg(target_os = "macos")]
         if !self.player_page || !self.video_mode {
-            self.video_player.sync(false, None, false, 0.0, self.settings.speed);
+            self.video_player.sync(false, None, None, false, 0.0, self.settings.speed);
         }
         self.remember(false);
     }

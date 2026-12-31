@@ -44,6 +44,8 @@ pub struct Track {
     pub origin: Option<Origin>,
     /// Şarkının resmi video karşılığı (YouTube Music `counterpart`), varsa.
     pub video_id: Option<String>,
+    /// Parçanın kendisi zaten bir müzik videosu mu (OMV/UGC)?
+    pub is_video: bool,
 }
 
 /// Satırı bulunduğu yerden çıkarmaya yarayan anahtar.

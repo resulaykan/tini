@@ -348,6 +348,9 @@ impl App {
             Graphics::Gpu(name) => (
                 GOOD,
                 format!("Çizen: {name}"),
+                #[cfg(target_os = "macos")]
+                "Apple Metal. Ekranın kendi yenileme hızında (60–165 Hz) donanım hızlandırmalı çizer.",
+                #[cfg(not(target_os = "macos"))]
                 "Direct3D 11. Kapatırsan belleğin tamamı uygulama yeniden açılınca boşalır.",
             ),
             Graphics::Failed(why) => {

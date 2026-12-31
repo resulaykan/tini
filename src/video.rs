@@ -41,6 +41,18 @@ pub enum Status {
     Failed,
 }
 
+/// Çalan şarkının videosu olup olmadığı.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Availability {
+    #[default]
+    Unknown,
+    Checking,
+    Available,
+    Unavailable,
+}
+
+pub const NO_VIDEO: &str = "Bu şarkının videosu yok";
+
 unsafe extern "C" {
     fn tini_macos_video_load(url: *const std::ffi::c_char, user_agent: *const std::ffi::c_char, start_secs: f64);
     fn tini_macos_video_sync(
@@ -49,6 +61,10 @@ unsafe extern "C" {
         y: f64,
         w: f64,
         h: f64,
+        cx: f64,
+        cy: f64,
+        cw: f64,
+        ch: f64,
         playing: i32,
         audio_secs: f64,
         speed: f64,
@@ -84,6 +100,7 @@ impl VideoPlayer {
         &self,
         visible: bool,
         rect: Option<egui::Rect>,
+        cutout: Option<egui::Rect>,
         playing: bool,
         audio_secs: f64,
         speed: f32,
@@ -91,6 +108,12 @@ impl VideoPlayer {
         let (x, y, w, h) = match rect {
             Some(r) if visible && r.width() > 2.0 && r.height() > 2.0 => {
                 (f64::from(r.left()), f64::from(r.top()), f64::from(r.width()), f64::from(r.height()))
+            }
+            _ => (0.0, 0.0, 0.0, 0.0),
+        };
+        let (cx, cy, cw, ch) = match (rect, cutout) {
+            (Some(r), Some(c)) if visible && r.intersects(c) => {
+                (f64::from(c.left()), f64::from(c.top()), f64::from(c.width()), f64::from(c.height()))
             }
             _ => (0.0, 0.0, 0.0, 0.0),
         };
@@ -102,6 +125,10 @@ impl VideoPlayer {
                 y,
                 w,
                 h,
+                cx,
+                cy,
+                cw,
+                ch,
                 i32::from(playing),
                 audio_secs.max(0.0),
                 f64::from(speed).clamp(0.25, 3.0),
@@ -136,7 +163,7 @@ impl VideoPlayer {
 
 /// Pencere simge durumuna alındığında ya da saklandığında video katmanını gizleyip duraklatır.
 pub fn hide_overlay() {
-    unsafe { tini_macos_video_sync(0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 1.0) };
+    unsafe { tini_macos_video_sync(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 1.0) };
 }
 
 impl Drop for VideoPlayer {
@@ -156,6 +183,7 @@ impl Drop for VideoPlayer {
 pub fn resolve(client: &Client, track: &Track) -> Result<ResolvedVideo, String> {
     if let Some(counterpart) = track.video_id.as_deref().filter(|id| *id != track.id)
         && let Ok(stream) = resolve_id(client, counterpart)
+        && stream.is_widescreen()
     {
         return Ok(ResolvedVideo {
             video_id: counterpart.to_owned(),
@@ -166,20 +194,19 @@ pub fn resolve(client: &Client, track: &Track) -> Result<ResolvedVideo, String> 
         });
     }
 
-    let own = resolve_id(client, &track.id);
-    if let Ok(ref stream) = own
+    if let Ok(stream) = resolve_id(client, &track.id)
         && stream.is_widescreen()
     {
         return Ok(ResolvedVideo {
             video_id: track.id.clone(),
-            url: stream.url.clone(),
+            url: stream.url,
             user_agent: USER_AGENT.into(),
             switched: false,
             seconds: stream.seconds,
         });
     }
 
-    // Şarkı kare kapaklı ATV ise resmi müzik videosunu ara.
+    // Şarkı kare kapaklı ses (ATV) ise YouTube Music Videolar'da resmi müzik videosunu ara.
     if let Some(found) = search_clip(client, track)
         && found.id != track.id
         && let Ok(stream) = resolve_id(client, &found.id)
@@ -194,14 +221,7 @@ pub fn resolve(client: &Client, track: &Track) -> Result<ResolvedVideo, String> 
         });
     }
 
-    let stream = own?;
-    Ok(ResolvedVideo {
-        video_id: track.id.clone(),
-        url: stream.url,
-        user_agent: USER_AGENT.into(),
-        switched: false,
-        seconds: stream.seconds,
-    })
+    Err(NO_VIDEO.into())
 }
 
 struct StreamCandidate {
@@ -385,6 +405,9 @@ fn search_clip(client: &Client, track: &Track) -> Option<Track> {
     candidates.into_iter().find(|cand| {
         let cand_title = cand.title.to_lowercase();
         let cand_artist = cand.artist.to_lowercase();
+        if cand_artist.contains(" - topic") || cand_title.contains("official audio") {
+            return false;
+        }
         let title_ok = title_words.is_empty()
             || title_words.iter().any(|w| cand_title.contains(w));
         let artist_ok = artist_words.is_empty()

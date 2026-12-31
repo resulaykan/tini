@@ -202,11 +202,17 @@ fn parse_station(chip: &Value) -> Option<Station> {
 }
 
 fn parse_queue_row(row: &Value) -> Option<Track> {
+    let video_type = row
+        .pointer(
+            "/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType",
+        )
+        .and_then(Value::as_str);
     let mut track = Track {
         id: row["videoId"].as_str()?.to_owned(),
         title: joined(row.pointer("/title/runs")),
         seconds: parse_duration(&joined(row.pointer("/lengthText/runs"))),
         thumb: largest(row.pointer("/thumbnail/thumbnails")),
+        is_video: matches!(video_type, Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC")),
         ..Track::default()
     };
     let details = row.pointer("/longBylineText/runs").and_then(Value::as_array);
@@ -779,5 +785,34 @@ mod tests {
         assert_eq!(extras.tracks.len(), 1);
         assert_eq!(extras.tracks[0].id, "ATV_123");
         assert_eq!(extras.tracks[0].video_id.as_deref(), Some("OMV_456"));
+        assert!(!extras.tracks[0].is_video);
+    }
+
+    #[test]
+    fn music_video_type_flags_real_videos() {
+        let row = |id: &str, kind: &str| json!({
+            "playlistPanelVideoRenderer": {
+                "videoId": id,
+                "title": { "runs": [plain("Test")] },
+                "navigationEndpoint": {
+                    "watchEndpoint": {
+                        "watchEndpointMusicSupportedConfigs": {
+                            "watchEndpointMusicConfig": { "musicVideoType": kind }
+                        }
+                    }
+                }
+            }
+        });
+        let page = json!({
+            "playlistPanelRenderer": {
+                "contents": [
+                    row("A", "MUSIC_VIDEO_TYPE_OMV"),
+                    row("B", "MUSIC_VIDEO_TYPE_UGC"),
+                    row("C", "MUSIC_VIDEO_TYPE_ATV")
+                ]
+            }
+        });
+        let tracks = parse_extras(&page).tracks;
+        assert_eq!(tracks.iter().map(|t| t.is_video).collect::<Vec<_>>(), [true, true, false]);
     }
 }

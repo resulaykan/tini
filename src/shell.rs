@@ -29,13 +29,15 @@ use winit::keyboard::ModifiersState;
 use winit::platform::macos::WindowAttributesExtMacOS;
 #[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowId};
 
 #[cfg(windows)]
 pub type NativeWindow = HWND;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub type NativeWindow = *mut std::ffi::c_void;
+#[cfg(not(any(windows, target_os = "macos")))]
 pub type NativeWindow = ();
 
 use crate::gpu::Gpu;
@@ -311,10 +313,7 @@ impl<S: Screen> Shell<S> {
                 Ok(gpu) => {
                     self.screen.graphics_changed(Graphics::Gpu(gpu.name.clone()));
                     open.output = Some(Output::Gpu(Box::new(gpu)));
-                    // Ekran 144 Hz ise animasyonlar da 144 kare aksın.
-                    let rate = open.window.current_monitor();
-                    let rate = rate.and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000);
-                    self.pace = Duration::from_secs_f64(1000.0 / f64::from(rate.max(30_000)));
+                    self.pace = monitor_pace(&open.window);
                     return Ok(());
                 }
                 Err(e) => {
@@ -338,7 +337,8 @@ impl<S: Screen> Shell<S> {
 
     fn schedule(&mut self, after: Duration) {
         let Some(at) = Instant::now().checked_add(after) else { return };
-        let lively = self.lively.is_some_and(|since| since.elapsed() < LIVELY);
+        let gpu = self.open.as_ref().is_some_and(|o| matches!(o.output, Some(Output::Gpu(_))));
+        let lively = gpu || self.lively.is_some_and(|since| since.elapsed() < LIVELY);
         let pace = if lively { self.pace } else { self.pace.max(FRAME) };
         let at = at.max(self.last_frame + pace);
         self.next_frame = Some(self.next_frame.map_or(at, |next| next.min(at)));
@@ -349,6 +349,9 @@ impl<S: Screen> Shell<S> {
         let Some(open) = self.open.as_ref().filter(|open| open.visible && !open.is_away()) else {
             return;
         };
+        if matches!(open.output, Some(Output::Gpu(_))) {
+            self.pace = monitor_pace(&open.window);
+        }
         let mut now = self.placement;
         now.maximized = open.window.is_maximized();
         if !now.maximized {
@@ -623,9 +626,35 @@ fn native_window(window: &Window) -> Result<NativeWindow, String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn native_window(window: &Window) -> Result<NativeWindow, String> {
+    match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
+        RawWindowHandle::AppKit(handle) => Ok(handle.ns_view.as_ptr()),
+        _ => Err("pencere tanınmadı".into()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn native_window(_window: &Window) -> Result<NativeWindow, String> {
     Ok(())
+}
+
+/// Ekranın gerçek yenileme hızına (60 / 120 / 144 / 165 Hz) uygun kare aralığı.
+fn monitor_pace(window: &Window) -> Duration {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_view) = native_window(window) {
+            unsafe extern "C" {
+                fn tini_macos_screen_max_fps(ns_view: *mut std::ffi::c_void) -> i32;
+            }
+            let fps = unsafe { tini_macos_screen_max_fps(ns_view) };
+            if fps >= 30 {
+                return Duration::from_secs_f64(1.0 / f64::from(fps));
+            }
+        }
+    }
+    let rate = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000);
+    Duration::from_secs_f64(1000.0 / f64::from(rate.max(30_000)))
 }
 
 pub(crate) fn start_gpu(window: &Window, renderer: &Renderer) -> Result<Gpu, String> {

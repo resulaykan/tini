@@ -453,6 +453,7 @@ void tini_macos_start_window_drag(void) {
 @property (nonatomic, strong) TiniVideoView *view;
 @property (nonatomic, assign) double lastSeekAt;
 @property (nonatomic, assign) BOOL seeking;
+@property (nonatomic, assign) NSRect lastCutout;
 @end
 
 @implementation TiniVideoController
@@ -508,6 +509,7 @@ void tini_macos_start_window_drag(void) {
 }
 
 - (void)syncVisible:(BOOL)visible x:(double)x y:(double)y w:(double)w h:(double)h
+                 cx:(double)cx cy:(double)cy cw:(double)cw ch:(double)ch
             playing:(BOOL)playing audioSecs:(double)audioSecs speed:(double)speed {
     if (!self.player || !self.view) return;
     NSWindow *win = [self mainWindow];
@@ -526,11 +528,40 @@ void tini_macos_start_window_drag(void) {
 
     CGFloat ny = content.isFlipped ? (CGFloat)y : (content.bounds.size.height - (CGFloat)y - (CGFloat)h);
     NSRect targetFrame = NSMakeRect((CGFloat)x, ny, (CGFloat)w, (CGFloat)h);
-    if (!NSEqualRects(self.view.frame, targetFrame)) {
+    BOOL frameChanged = !NSEqualRects(self.view.frame, targetFrame);
+    if (frameChanged) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         self.view.frame = targetFrame;
         self.view.playerLayer.frame = self.view.bounds;
+        [CATransaction commit];
+    }
+
+    // Arama önerileri gibi açılır bir alan videonun üstüne geliyorsa yalnızca o alanı GPU'da oy;
+    // video siyah ekrana düşmeden arkasında canlı akmaya devam eder.
+    NSRect cutout = (cw > 1.0 && ch > 1.0) ? NSMakeRect((CGFloat)cx, (CGFloat)cy, (CGFloat)cw, (CGFloat)ch) : NSZeroRect;
+    if (frameChanged || !NSEqualRects(self.lastCutout, cutout)) {
+        self.lastCutout = cutout;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (cutout.size.width > 1.0 && cutout.size.height > 1.0) {
+            // CAShapeLayer maske yolu alt-sol orijinlidir (y=0 altta, y=h üstte).
+            CGFloat rx = (CGFloat)(cx - x);
+            CGFloat ry = (CGFloat)(h - (cy - y) - ch);
+            CGRect hole = CGRectMake(rx, ry, (CGFloat)cw, (CGFloat)ch);
+            CGMutablePathRef path = CGPathCreateMutable();
+            CGPathAddRect(path, NULL, self.view.bounds);
+            CGFloat rad = fmin(10.0, fmin(hole.size.width, hole.size.height) * 0.5);
+            CGPathAddRoundedRect(path, NULL, hole, rad, rad);
+            CAShapeLayer *mask = [CAShapeLayer layer];
+            mask.frame = self.view.bounds;
+            mask.fillRule = kCAFillRuleEvenOdd;
+            mask.path = path;
+            CGPathRelease(path);
+            self.view.layer.mask = mask;
+        } else {
+            self.view.layer.mask = nil;
+        }
         [CATransaction commit];
     }
 
@@ -602,8 +633,10 @@ void tini_macos_start_window_drag(void) {
     }
     if (self.view) {
         self.view.hidden = YES;
+        self.view.layer.mask = nil;
         [self.view removeFromSuperview];
     }
+    self.lastCutout = NSZeroRect;
     self.seeking = NO;
     self.lastSeekAt = 0.0;
 }
@@ -630,9 +663,11 @@ void tini_macos_video_load(const char *url, const char *user_agent, double start
 }
 
 void tini_macos_video_sync(int32_t visible, double x, double y, double w, double h,
+                           double cx, double cy, double cw, double ch,
                            int32_t playing, double audio_secs, double speed) {
     void (^work)(void) = ^{
         [video_controller() syncVisible:(visible != 0) x:x y:y w:w h:h
+                                     cx:cx cy:cy cw:cw ch:ch
                                 playing:(playing != 0) audioSecs:audio_secs speed:speed];
     };
     if ([NSThread isMainThread]) work();

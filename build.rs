@@ -26,21 +26,26 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn build_macos_bridge() {
     println!("cargo:rerun-if-changed=macos/bridge.m");
+    println!("cargo:rerun-if-changed=macos/metal.m");
     let out_dir = Path::new(&std::env::var_os("OUT_DIR").unwrap()).to_path_buf();
-    let obj = out_dir.join("tini_macos_bridge.o");
+    let bridge_obj = out_dir.join("tini_macos_bridge.o");
+    let metal_obj = out_dir.join("tini_macos_metal.o");
     let lib = out_dir.join("libtini_macos_bridge.a");
 
-    let status = std::process::Command::new("clang")
-        .args(["-c", "-fobjc-arc", "-O2", "macos/bridge.m", "-o"])
-        .arg(&obj)
-        .status()
-        .expect("clang çalıştırılamadı");
-    assert!(status.success(), "macos/bridge.m derlenemedi");
+    for (src, obj) in [("macos/bridge.m", &bridge_obj), ("macos/metal.m", &metal_obj)] {
+        let status = std::process::Command::new("clang")
+            .args(["-c", "-fobjc-arc", "-O2", src, "-o"])
+            .arg(obj)
+            .status()
+            .expect("clang çalıştırılamadı");
+        assert!(status.success(), "{src} derlenemedi");
+    }
 
     let status = std::process::Command::new("ar")
         .args(["crus"])
         .arg(&lib)
-        .arg(&obj)
+        .arg(&bridge_obj)
+        .arg(&metal_obj)
         .status()
         .expect("ar çalıştırılamadı");
     assert!(status.success(), "libtini_macos_bridge.a oluşturulamadı");
@@ -53,6 +58,7 @@ fn build_macos_bridge() {
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=IOSurface");
     println!("cargo:rustc-link-lib=framework=MediaPlayer");
+    println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=Security");
 }

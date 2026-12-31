@@ -383,7 +383,8 @@ impl App {
         }
         ui.painter().add(Shape::mesh(mesh));
         if moving || sound.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            let step = if matches!(self.graphics, crate::shell::Graphics::Gpu(_)) { 16 } else { 33 };
+            ui.ctx().request_repaint_after(Duration::from_millis(step));
         }
     }
 
@@ -420,7 +421,14 @@ impl App {
         {
             let center_x = if theater { left.center().x } else { left.left() + (left.width() - 48.0) / 2.0 };
             let bar_y = left.top() + 26.0;
-            video_mode_bar(ui, pos2(center_x, bar_y), self.video_mode, self.video_theater, actions);
+            video_mode_bar(
+                ui,
+                pos2(center_x, bar_y),
+                self.video_mode,
+                self.video_theater,
+                self.video_availability,
+                actions,
+            );
         }
 
         if show_video {
@@ -446,6 +454,15 @@ impl App {
                 ui.painter().rect_stroke(frame, round, Stroke::new(1.0, c.over(22)), StrokeKind::Inside);
 
                 let av_status = self.video_player.status();
+                // Diyalog ya da açılır menü videoyu geçici gizlediyse siyah kutu yerine kapak görünsün.
+                if (self.dialog.is_some() || Popup::is_any_open(ui.ctx()))
+                    && matches!((&self.video_state, av_status), (Lazy::Ready(_), crate::video::Status::Ready))
+                {
+                    let mut kit = kit!(self, actions);
+                    let side = frame.height();
+                    let thumb = Rect::from_center_size(frame.center(), vec2(side, side));
+                    kit.cover(ui, track.thumb.as_deref(), thumb);
+                }
                 let mut retry_clicked = false;
                 let failed_msg = match (&self.video_state, av_status) {
                     (Lazy::Missing(err), _) => Some(err.as_str()),
@@ -780,8 +797,10 @@ fn video_mode_bar(
     center: Pos2,
     video_mode: bool,
     theater: bool,
+    availability: crate::video::Availability,
     actions: &mut Vec<Action>,
 ) {
+    use crate::video::Availability;
     let c = colors();
     const PILL_W: f32 = 156.0;
     const PILL_H: f32 = 32.0;
@@ -794,19 +813,34 @@ fn video_mode_bar(
         StrokeKind::Inside,
     );
 
+    let video_enabled = availability == Availability::Available || video_mode;
     let (left, right) = pill.shrink(2.0).split_left_right_at_x(pill.center().x);
     for (rect, label, is_video) in [(left, "Şarkı", false), (right, "Video", true)] {
         let active = video_mode == is_video;
-        let resp = ui.interact(rect, ui.scope_id().with(("vmode", is_video)), Sense::click());
+        let enabled = !is_video || video_enabled;
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(rect, ui.scope_id().with(("vmode", is_video)), sense);
         if active {
             ui.painter().rect_filled(rect, CornerRadius::same(14), c.over(46));
-        } else if resp.hovered() {
+        } else if enabled && resp.hovered() {
             ui.painter().rect_filled(rect, CornerRadius::same(14), c.over(18));
         }
         let font = if active { fonts::bold(13.0) } else { fonts::regular(13.0) };
-        let color = if active || resp.hovered() { c.text } else { c.muted };
+        let color = if !enabled {
+            c.over(64)
+        } else if active || resp.hovered() {
+            c.text
+        } else {
+            c.muted
+        };
         ui.painter().text(rect.center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, label, font, color);
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
+        if !enabled {
+            let hint = match availability {
+                Availability::Checking | Availability::Unknown => "Video kontrol ediliyor…",
+                _ => "Bu şarkının videosu yok",
+            };
+            resp.on_hover_text(hint);
+        } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
             actions.push(Action::VideoMode(is_video));
         }
     }

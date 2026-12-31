@@ -98,6 +98,7 @@ impl Look {
 impl App {
     pub(crate) fn draw(&mut self, ui: &mut Ui) -> Vec<Action> {
         theme::choose(ui.ctx(), &self.settings);
+        self.look.dropdown.rect = None;
         #[cfg(target_os = "macos")]
         {
             self.video_rect = None;
@@ -149,14 +150,13 @@ impl App {
 
         #[cfg(target_os = "macos")]
         {
-            let dropdown = self.look.dropdown.open && !self.suggestions.list.is_empty();
+            let cutout = self.look.dropdown.rect.filter(|_| self.look.dropdown.open);
             let can_show = self.video_mode
                 && self.player_page
                 && page >= 0.99
                 && self.dialog.is_none()
-                && !Popup::is_any_open(ui.ctx())
-                && !dropdown;
-            self.sync_video(can_show);
+                && !Popup::is_any_open(ui.ctx());
+            self.sync_video(can_show, cutout);
             if can_show && self.video_player.status() != crate::video::Status::Ready {
                 ui.ctx().request_repaint_after(Duration::from_millis(120));
             }
@@ -210,7 +210,10 @@ impl App {
         ];
         actions.extend(simple.into_iter().filter(|(key, _)| pressed(*key)).map(|(_, action)| action));
         #[cfg(target_os = "macos")]
-        if self.player_page && pressed(Key::V) {
+        if self.player_page
+            && pressed(Key::V)
+            && (self.video_mode || self.video_availability == crate::video::Availability::Available)
+        {
             actions.push(Action::VideoMode(!self.video_mode));
         }
         if pressed(Key::R) {
