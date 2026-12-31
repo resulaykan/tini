@@ -1,0 +1,648 @@
+//! Alttaki oynatıcı çubuğu ve onun açılmış hâli: büyük kapak, sıra, sözler, benzerler.
+
+use std::time::Duration;
+
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, LayerId, Order, Popup, PopupCloseBehavior, Pos2,
+    Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+use super::settings::{speed_text, tempo_controls};
+use super::widgets::*;
+use super::{PADDING, divider, lyrics, pages, region};
+use crate::api::{Addition, Rating};
+use crate::app::{Action, App, Panel, Phase, SLEEP_MINUTES, Sleep, Tab, Lazy};
+use crate::fonts;
+use crate::icons::{self, Icon};
+use crate::settings::{Repeat, Settings};
+use crate::spectrum::BARS;
+use crate::tempo::Tempo;
+use crate::theme::colors;
+
+/// İlerleme çizgisinin, tutulabilsin diye çubuğun üstüne taşan payı.
+pub const GRIP: f32 = 7.0;
+/// Beğenme animasyonunun süresi.
+const LIKED: Duration = Duration::from_millis(900);
+/// Çubuğun iki ucundaki pay. Düğmeler kümeli duruyor: küme içinde bitişik, kümeler arasında bu
+/// kadar boşluk var.
+const EDGE: f32 = 20.0;
+const BUTTON: f32 = 36.0;
+const APART: f32 = 16.0;
+
+fn volume_width(bar: Rect) -> f32 {
+    if bar.width() >= 1100.0 { 88.0 } else { 64.0 }
+}
+
+/// Sağdaki beş düğmenin ve ses çizgisinin kapladığı yer, rozetler hariç.
+fn right_width(bar: Rect) -> f32 {
+    EDGE + 5.0 * BUTTON + 2.0 * APART + volume_width(bar) + 4.0
+}
+
+impl App {
+    pub(super) fn player_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let c = colors();
+        let mut bar = ui.max_rect();
+        bar.min.y += GRIP;
+        bar.max.y = bar.min.y + super::PLAYER;
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, c.lit_bar(self.look.glow));
+        let Some(track) = self.current_track().cloned() else { return };
+        // Boş yerine tıklanınca oynatıcı sayfası açılıp kapansın; düğmeler bunun üstünde.
+        let ground = ui.interact(bar, ui.scope_id().with("ground"), Sense::click());
+        if ground.clicked() {
+            actions.push(Action::PlayerPage(!self.player_page));
+        }
+        let y = bar.center().y;
+        let total = track.seconds.map_or(0.0, f64::from);
+        let position = match self.scrub {
+            Some(at) => f64::from(at) * total,
+            None => self.position().min(total),
+        };
+
+        // Orta: süreyle birlikte düğmeler. Çalma düğmesi pencerenin tam ortasında; pencere
+        // sağdakilere yetmeyecek kadar darsa biraz sola kayar.
+        const TO_SKIP: f32 = PLAY / 2.0 + 8.0 + BUTTON / 2.0;
+        const TO_TIME: f32 = TO_SKIP + BUTTON / 2.0 + 10.0;
+        let whole = line(ui, &clock(total as u32), fonts::regular(13.0), c.muted, 80.0);
+        let half = TO_TIME + whole.size().x + 24.0;
+        let middle = bar.center().x.min(bar.right() - right_width(bar) - half).round();
+
+        let left = Rect::from_x_y_ranges(bar.left() + EDGE..=middle - half, bar.y_range());
+        self.now_playing(ui, &track, left, actions);
+
+        // Rakamların kuyruğu yok: satırın ortası göze bir piksel aşağıda geliyor.
+        let write = |side: f32, align: Align2, text: String, color: Color32| {
+            let at = pos2(middle + side * TO_TIME, y - 1.0);
+            ui.painter().text(at, align, text, fonts::regular(13.0), color);
+        };
+        write(-1.0, Align2::RIGHT_CENTER, clock(position as u32), c.text);
+        if total > 0.0 {
+            write(1.0, Align2::LEFT_CENTER, clock(total as u32), c.muted);
+        }
+        if skip_button(ui, -1.0, pos2(middle - TO_SKIP, y), true) {
+            actions.push(Action::Previous);
+        }
+        if play_button(ui, &self.phase, pos2(middle, y)) {
+            actions.push(Action::Toggle);
+        }
+        if skip_button(ui, 1.0, pos2(middle + TO_SKIP, y), self.has_next()) {
+            actions.push(Action::Next);
+        }
+        self.right_buttons(ui, bar, middle + half, actions);
+
+        // Üst kenar: ilerleme. En son geliyor ki altındaki "boş yer" tıklamayı kapmasın.
+        let rect = Rect::from_min_max(pos2(bar.left(), bar.top() - GRIP), pos2(bar.right(), bar.top() + GRIP));
+        let filled = if total > 0.0 { (position / total) as f32 } else { 0.0 };
+        let (response, pointer) = slider(ui, "seek", rect, filled, self.player.downloaded(), c.accent);
+        if total > 0.0 {
+            let over = response.hover_pos().map(|at| (at.x - rect.left()) / rect.width());
+            if let Some(at) = pointer.or(over) {
+                time_bubble(ui, rect, at, clock((f64::from(at) * total) as u32));
+            }
+            if pointer.is_some() {
+                self.scrub = pointer;
+            }
+            if (response.drag_stopped() || response.clicked())
+                && let Some(at) = self.scrub.take()
+            {
+                actions.push(Action::Seek(f64::from(at) * total));
+            }
+        }
+    }
+
+    /// Soldaki kapak, ad ve beğeni düğmeleri.
+    fn now_playing(&mut self, ui: &mut Ui, track: &crate::api::Track, area: Rect, actions: &mut Vec<Action>) {
+        let c = colors();
+        const COVER: f32 = 48.0;
+        const GAPS: f32 = 12.0 + 8.0;
+        let around = COVER + GAPS + 3.0 * BUTTON;
+        let text_width = area.width() - around;
+        let title = line(ui, &track.title, fonts::bold(15.0), c.text, text_width);
+        let (below, color) = match &self.phase {
+            Phase::Failed(e) => (e.clone(), c.error),
+            _ => {
+                // Tek şarkılık albümlerin adı şarkınınkiyle aynı; iki kez yazmayalım.
+                let same = |album: &&String| album.trim().to_lowercase() == track.title.trim().to_lowercase();
+                let album = track.album.as_ref().filter(|album| !same(album));
+                let album = album.map(|album| format!(" • {album}"));
+                (track.artist.clone() + &album.unwrap_or_default(), c.muted)
+            }
+        };
+        let subtitle = line(ui, &below, fonts::regular(13.0), color, text_width);
+        let text_width = title.size().x.max(subtitle.size().x);
+        let cover = pos2(area.left(), area.center().y - COVER / 2.0);
+        let cover = Rect::from_min_size(cover, vec2(COVER, COVER));
+
+        let liked = self.just_liked(&track.id);
+        let mut kit = kit!(self, actions);
+        let tint = kit.cover(ui, track.thumb.as_deref(), cover);
+        let height = title.size().y + subtitle.size().y;
+        let text = pos2(cover.right() + 12.0, (area.center().y - height / 2.0).round() - 1.0);
+        let second = text + vec2(0.0, title.size().y);
+        ui.painter().galley(text, title, c.text);
+        ui.painter().galley(second, subtitle, color);
+        if let Phase::Failed(e) = kit.phase {
+            let rect = Rect::from_min_size(text, vec2(text_width, COVER));
+            ui.interact(rect, ui.scope_id().with("error"), Sense::hover()).on_hover_text(e);
+        }
+
+        let rating = track.rating;
+        let first = text.x + text_width + 8.0 + BUTTON / 2.0;
+        let place = |i: f32| {
+            Rect::from_center_size(pos2(first + i * BUTTON, area.center().y), vec2(BUTTON, BUTTON))
+        };
+        let ratings = [
+            (Rating::Disliked, icons::DISLIKE, icons::DISLIKE_ON, "Beğenme"),
+            (Rating::Liked, icons::LIKE, icons::LIKE_ON, "Beğen"),
+        ];
+        for (i, (value, icon, icon_on, hint)) in ratings.into_iter().enumerate() {
+            let on = rating == Some(value);
+            // Bilgisi gelmeden basılırsa neyi değiştirdiğimizi bilemeyiz; sönük dursun.
+            let look = match (rating, on) {
+                (None, _) => Look::Waiting,
+                (_, true) => Look::Filled,
+                _ => Look::Quiet,
+            };
+            let icon = if on { icon_on } else { icon };
+            let rect = place(i as f32);
+            let mut size = rect.width();
+            if let Some(t) = liked.filter(|_| value == Rating::Liked && on) {
+                burst(ui, rect.center(), 17.0, (t * 1.3).min(1.0));
+                // Simge bir an büyüyüp yerine oturur.
+                size *= 1.0 + 0.45 * (t * 2.2).min(1.0) * (1.0 - (t * 1.6).min(1.0));
+            }
+            let rect = Rect::from_center_size(rect.center(), vec2(size, size));
+            if bar_icon(ui, hint, icon, rect, hint, look).clicked() && rating.is_some() {
+                let rating = if on { Rating::None } else { value };
+                kit.actions.push(Action::Rate(track.clone(), rating));
+            }
+        }
+        let more = bar_icon(ui, "more", icons::MORE, place(2.0), "Diğer seçenekler", Look::Quiet);
+        Popup::menu(&more).show(|ui| track_menu(ui, track, Row::default(), kit.actions));
+        self.look.track_tint = tint.or(self.look.track_tint);
+    }
+
+    /// Bu şarkı az önce beğenildiyse animasyonun neresindeyiz (0'dan 1'e).
+    fn just_liked(&self, id: &str) -> Option<f32> {
+        let (liked, since) = self.look.liked.as_ref()?;
+        let t = since.elapsed().as_secs_f32() / LIKED.as_secs_f32();
+        (liked == id && t < 1.0).then_some(t)
+    }
+
+    /// Sağdaki düğmeler ve rozetler; `limit`in soluna taşacak rozet yazılmaz.
+    fn right_buttons(&mut self, ui: &mut Ui, bar: Rect, limit: f32, actions: &mut Vec<Action>) {
+        let c = colors();
+        let y = bar.center().y;
+        // Sağdan sola dizilir.
+        let mut x = bar.right() - EDGE;
+        let mut place = |width: f32, gap: f32| {
+            let rect = Rect::from_center_size(pos2(x - width / 2.0, y), vec2(width, BUTTON));
+            x -= width + gap;
+            rect
+        };
+        let (icon, hint) = if self.player_page {
+            (icons::DOWN, "Oynatıcıyı küçült")
+        } else {
+            (icons::UP, "Oynatıcıyı aç")
+        };
+        if bar_icon(ui, "expand", icon, place(BUTTON, APART), hint, Look::Quiet).clicked() {
+            actions.push(Action::PlayerPage(!self.player_page));
+        }
+
+        let hint = "Sıradakileri karıştır";
+        if bar_icon(ui, "shuffle", icons::SHUFFLE, place(BUTTON, 0.0), hint, Look::Quiet).clicked() {
+            actions.push(Action::Shuffle);
+        }
+        let repeat = self.settings.repeat;
+        let (icon, hint, look) = match repeat {
+            Repeat::Off => (icons::REPEAT, "Tekrar kapalı", Look::Quiet),
+            Repeat::All => (icons::REPEAT, "Hepsini tekrarla", Look::On),
+            Repeat::One => (icons::REPEAT_ONE, "Bu şarkıyı tekrarla", Look::On),
+        };
+        if bar_icon(ui, "repeat", icon, place(BUTTON, APART), hint, look).clicked() {
+            actions.push(Action::Change(Settings { repeat: repeat.next(), ..self.settings.clone() }));
+        }
+
+        let volume = self.player.volume();
+        let rect = place(volume_width(bar), 4.0).shrink2(vec2(0.0, 8.0));
+        if let (_, Some(volume)) = slider(ui, "volume", rect, volume, 0.0, c.text) {
+            actions.push(Action::Volume(volume));
+        }
+        let (icon, hint) =
+            match volume {
+            0.5.. => (icons::VOLUME, "Sesi kapat"),
+            0.01.. => (icons::VOLUME_LOW, "Sesi kapat"),
+            _ => (icons::MUTE, "Sesi aç"),
+        };
+        if bar_icon(ui, "mute", icon, place(BUTTON, 0.0), hint, Look::Quiet).clicked() {
+            actions.push(Action::Mute);
+        }
+        let changed = self.settings.tempo() != Tempo::NORMAL;
+        let look = if changed || self.sleep.is_some() { Look::On } else { Look::Quiet };
+        let hint = "Hız, ton ve uyku zamanlayıcı";
+        let more = bar_icon(ui, "sound", icons::EQUALIZER, place(BUTTON, 0.0), hint, look);
+        let left = more.rect.left();
+        Popup::menu(&more)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.sound_menu(ui, actions));
+
+        let sleep = self.sleep_left().map(|left| match left {
+            60.0.. => format!("{:.0} dk", (left / 60.0).ceil()),
+            _ => format!("{left:.0} sn"),
+        });
+        let badges = [
+            sleep.map(|left| (Some(icons::SLEEP), left)),
+            changed.then(|| (Some(icons::TEMPO), speed_text(self.settings.speed))),
+            self.kbps.map(|kbps| (None, format!("{} kbps", nominal(kbps)))),
+        ];
+        let mut right = left - 6.0;
+        for (icon, text) in badges.into_iter().flatten() {
+            let text = line(ui, &text, fonts::regular(11.5), c.quiet(), 80.0);
+            let shift = if icon.is_some() { 17.0 } else { 0.0 };
+            let size = text.size() + vec2(14.0 + shift, 6.0);
+            let badge = Rect::from_min_size(pos2(right - size.x, y - size.y / 2.0), size);
+            if badge.left() < limit {
+                break;
+            }
+            // Çerçevesiz: basılacak bir düğme sanılmasın.
+            ui.painter().rect_filled(badge, CornerRadius::same(5), c.over(20));
+            if let Some(icon) = icon {
+                icons::paint(ui, icon, pos2(badge.left() + 14.0, y), 14.0, c.accent);
+            }
+            ui.painter().galley(badge.min + vec2(7.0 + shift, 3.0), text, c.quiet());
+            right = badge.left() - 6.0;
+            if icon.is_none() {
+                let badge = ui.interact(badge, ui.scope_id().with("quality"), Sense::hover());
+                badge.on_hover_text(self.quality_note());
+            }
+        }
+    }
+
+    /// Çalan şarkının kalitesi neden bu?
+    pub(super) fn quality_note(&self) -> &'static str {
+        match (self.kbps, self.has_high, self.premium()) {
+            (Some(200..), ..) => "En yüksek kalite; Premium'la gelen ses.",
+            (_, _, Some(false)) => "Normal kalite. 256 kbps için Premium hesap gerekiyor.",
+            (_, Some(false), _) => {
+                "Bu şarkının en yüksek kalitesi bu: YouTube, kullanıcıların yüklediği remix ve \
+                 cover'ların 256 kbps'ini vermiyor."
+            }
+            (_, Some(true), _) => "Normal kalite. Bu şarkının 256 kbps'i de var; Ayarlar > Oynatma'dan açılır.",
+            _ => "Normal kalite.",
+        }
+    }
+
+    /// Hız, ton ve uyku zamanlayıcı; ayar penceresini açmadan.
+    fn sound_menu(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        const WIDTH: f32 = 328.0;
+        let c = colors();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(WIDTH);
+        let title = |ui: &mut Ui, text: &str, now: &str| {
+            let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, 34.0), Sense::hover());
+            let at = rect.left_center() + vec2(10.0, -1.0);
+            ui.painter().text(at, Align2::LEFT_CENTER, text, fonts::bold(14.0), c.text);
+            let at = rect.right_center() - vec2(10.0, 1.0);
+            ui.painter().text(at, Align2::RIGHT_CENTER, now, fonts::regular(13.0), c.muted);
+        };
+        // Kenarlardan pay bırakarak, istediği kadar yer kaplayan bölüm.
+        let inset = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+            ui.horizontal_top(|ui| {
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_width(WIDTH - 20.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    add(ui);
+                });
+            });
+        };
+        title(ui, "Hız ve ton", "");
+        inset(ui, &mut |ui| tempo_controls(ui, &self.settings, actions));
+        divider(ui, WIDTH);
+        let left = match (self.sleep, self.sleep_left()) {
+            (Some(Sleep::At(..)), Some(left)) => format!("{} kaldı", clock(left.ceil() as u32)),
+            (Some(Sleep::SongEnd), _) => "Şarkı bitince duracak".to_owned(),
+            _ => "Süre dolunca müzik usulca durur".to_owned(),
+        };
+        title(ui, "Uyku zamanlayıcı", &left);
+        let minutes = SLEEP_MINUTES.map(|minutes| format!("{minutes} dk"));
+        let names = ["Kapalı"].into_iter().chain(minutes.iter().map(String::as_str)).chain(["Şarkı bitince"]);
+        let last = SLEEP_MINUTES.len() + 1;
+        let now = match self.sleep {
+            None => Some(0),
+            Some(Sleep::At(minutes, _)) => {
+                SLEEP_MINUTES.iter().position(|choice| *choice == minutes).map(|i| i + 1)
+            }
+            Some(Sleep::SongEnd) => Some(last),
+        };
+        let mut names = Some(names);
+        let mut chosen = None;
+        inset(ui, &mut |ui| chosen = names.take().and_then(|names| chips(ui, names, now)));
+        if let Some(i) = chosen.filter(|_| chosen != now) {
+            actions.push(Action::Sleep(match i {
+                0 => None,
+                _ if i == last => Some(Sleep::SongEnd),
+                _ => Some(Sleep::after(SLEEP_MINUTES[i - 1])),
+            }));
+        }
+        ui.add_space(4.0);
+        divider(ui, WIDTH);
+        if menu_item(ui, icons::ALARM, "Müzikle uyan") {
+            Popup::close_all(ui.ctx());
+            actions.push(Action::Dialog(Some(Panel::Alarm)));
+        }
+        if menu_item(ui, icons::EQUALIZER, "Ses çıkışı ve ekolayzır") {
+            Popup::close_all(ui.ctx());
+            actions.push(Action::Dialog(Some(Panel::Sound)));
+        }
+    }
+
+    /// Kapağın altında, çalan sesle birlikte oynayan çubuklar.
+    fn visualizer(&mut self, ui: &Ui, area: Rect) {
+        let c = colors();
+        let passed = ui.input(|i| i.stable_dt).clamp(0.005, 0.1);
+        let sound = self.player.sound().filter(|_| self.phase == Phase::Playing);
+        let (sound, rate) = sound.map_or((None, 44_100.0), |(sound, rate)| (Some(sound), rate));
+        let spectrum = &mut self.look.spectrum;
+        let moving = spectrum.follow(sound.as_ref(), rate, passed);
+        let column = area.width() / BARS as f32;
+        let width = (column * 0.6).round().max(2.0);
+        let shapes = spectrum.bars.iter().enumerate().map(|(i, bar)| {
+            let x = area.left() + column * (i as f32 + 0.5);
+            // Ses yokken de ince bir çizgi kalsın; yeri belli olsun.
+            let height = (area.height() * bar).max(2.0);
+            let rect = Rect::from_center_size(pos2(x, area.bottom() - height / 2.0), vec2(width, height));
+            let color = if *bar > 0.01 { c.accent } else { c.over(50) };
+            Shape::rect_filled(rect, CornerRadius::same((width / 2.0).min(3.0) as u8), color)
+        });
+        // Hepsi tek şekil: yeniden çizilecek yer 48 ayrı parça değil tek dikdörtgen oluyor.
+        ui.painter().add(Shape::Vec(shapes.collect()));
+        if moving || sound.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    pub(super) fn player_page_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let area = ui.max_rect().shrink2(vec2(PADDING + 8.0, 0.0));
+        let Some(track) = self.current_track().cloned() else { return };
+        let panel = (area.width() * 0.42).clamp(380.0, 620.0);
+        let (left, right) = area.split_left_right_at_x(area.right() - panel);
+
+        let liked = self.just_liked(&track.id);
+        // Görselleştirici açıksa kapağın altında ona yer kalsın.
+        let below = if self.settings.visualizer { 84.0 } else { 0.0 };
+        let side = (left.width() - 48.0).min(left.height() - 64.0 - below).max(80.0).floor();
+        let cover = pos2(left.left() + (left.width() - 48.0) / 2.0, left.center().y - below / 2.0);
+        let cover = Rect::from_center_size(cover, vec2(side, side));
+        let button = ui.interact(cover, ui.scope_id().with("cover"), Sense::click());
+        let mut kit = kit!(self, actions);
+        kit.cover(ui, track.thumb.as_deref(), cover);
+        if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            kit.actions.push(Action::Toggle);
+        }
+        if let Some(t) = liked {
+            big_thumb(ui, cover, t);
+        }
+        if self.settings.visualizer {
+            let min = pos2(cover.left(), cover.bottom() + 20.0);
+            self.visualizer(ui, Rect::from_min_size(min, vec2(side, 64.0)));
+        }
+
+        let (tabs, body) = right.split_top_bottom_at_y(right.top() + 60.0);
+        if let Some(tab) = tab_row(ui, tabs, self.tab) {
+            actions.push(Action::Tab(tab));
+        }
+        let body = Rect::from_min_max(body.min, body.max + vec2(GUTTER, 0.0));
+        region(ui, ("tab", self.tab as u8), body, |ui| match self.tab {
+            Tab::Queue => self.queue_view(ui, actions),
+            Tab::Lyrics => {
+                let speed = if self.phase == Phase::Playing { self.settings.speed } else { 0.0 };
+                let now = self.position();
+                let follow = &mut self.look.follow;
+                let on = self.settings.translate;
+                let turkish = match &self.translation {
+                    Lazy::Ready(lines) if on => lines.as_slice(),
+                    _ => &[],
+                };
+                lazy(ui, &self.lyrics, |ui, text| {
+                    let (id, speed) = (&track.id, f64::from(speed));
+                    if let Some(at) = lyrics::view(ui, id, text, turkish, now, speed, follow) {
+                        actions.push(Action::Seek(at));
+                    }
+                    if !text.is_turkish() && lyrics::translate_button(ui, on, &self.translation) {
+                        actions.push(Action::Translate);
+                    }
+                });
+            }
+            Tab::Related => {
+                let mut kit = kit!(self, actions);
+                lazy(ui, &self.related, |ui, feed| {
+                    ScrollArea::vertical().id_salt(&track.id).auto_shrink(false).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - GUTTER);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (i, shelf) in feed.shelves.iter().enumerate() {
+                            ui.push_id(i, |ui| pages::shelf_view(ui, &mut kit, shelf, None));
+                        }
+                        ui.add_space(32.0);
+                    });
+                });
+                let hovered = kit.hovered;
+                self.watch_hover(ui, hovered, actions);
+            }
+        });
+    }
+
+    fn queue_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let c = colors();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width() - GUTTER;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
+        let count = format!("{} şarkı", self.queue.len());
+        let at = rect.left_center() + vec2(8.0, 4.0);
+        ui.painter().text(at, Align2::LEFT_CENTER, count, fonts::regular(13.5), c.muted);
+        let mut right = rect.right_center() + vec2(-8.0, 4.0);
+        let (clear, taken) = outlined(ui, right, Align2::RIGHT_CENTER, "Temizle");
+        if clear {
+            actions.push(Action::ClearQueue);
+        }
+        right.x -= taken + 8.0;
+        if outlined(ui, right, Align2::RIGHT_CENTER, "Listeye kaydet").0 {
+            let songs = self.queue.iter().map(|track| track.id.clone()).collect();
+            actions.push(Action::NewList(Some(Addition::Videos(songs))));
+        }
+
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
+        let title = line(ui, "Otomatik çalma", fonts::bold(14.5), c.text, rect.width() - 70.0);
+        ui.painter().galley(rect.min + vec2(8.0, 10.0), title, c.text);
+        let about = "Sıranın sonuna benzer içerikler ekler";
+        let about = line(ui, about, fonts::regular(13.0), c.muted, rect.width() - 70.0);
+        ui.painter().galley(rect.min + vec2(8.0, 31.0), about, c.muted);
+        let autoplay = self.settings.autoplay;
+        if switch(ui, "autoplay", pos2(rect.right() - 12.0, rect.center().y), autoplay) {
+            actions.push(Action::Change(Settings { autoplay: !autoplay, ..self.settings.clone() }));
+        }
+
+        if self.stations.len() > 1 {
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 46.0), Sense::hover());
+            let strip = Rect::from_min_size(rect.min + vec2(8.0, 0.0), vec2(width - 16.0, 34.0));
+            let names = self.stations.iter().map(|station| station.title.as_str());
+            if let Some(i) = chip_strip(ui, strip, names, self.station) {
+                actions.push(Action::Tune(i));
+            }
+        }
+
+        // Şarkı değişince liste de onu en üste getirsin.
+        let moved = self.current.filter(|_| self.current != self.look.scrolled_to);
+        self.look.scrolled_to = self.current;
+        let current = self.current;
+        let mut kit = kit!(self, actions);
+        // Aynı şarkı sırada iki kez olabilir; işareti yalnızca çalan taşısın.
+        let playing = kit.playing.take();
+        let dropped = rows(ui, "queue", moved, &self.queue, true, |ui, rect, i, track| {
+            kit.playing = playing.filter(|_| current == Some(i));
+            let options = Row { order: i, place: Place::Queue, ..Row::default() };
+            if track_row(ui, &mut kit, rect, track, options) {
+                let same = current == Some(i) && matches!(kit.phase, Phase::Playing | Phase::Paused);
+                kit.actions.push(if same { Action::Toggle } else { Action::Jump(i) });
+            }
+        });
+        if let Some((from, to)) = dropped {
+            kit.actions.push(Action::Move { from, to });
+        }
+        let hovered = kit.hovered;
+        self.watch_hover(ui, hovered, actions);
+    }
+}
+
+fn tab_row(ui: &Ui, area: Rect, now: Tab) -> Option<Tab> {
+    let c = colors();
+    let tabs = [(Tab::Queue, "SIRADAKİ"), (Tab::Lyrics, "ŞARKI SÖZLERİ"), (Tab::Related, "BENZER")];
+    let width = area.width() / tabs.len() as f32;
+    let line = Rect::from_min_max(pos2(area.left(), area.bottom() - 1.0), area.max);
+    ui.painter().rect_filled(line, CornerRadius::ZERO, c.over(26));
+    let mut clicked = None;
+    for (i, (tab, name)) in tabs.into_iter().enumerate() {
+        let min = area.min + vec2(i as f32 * width, 12.0);
+        let rect = Rect::from_min_max(min, pos2(min.x + width, area.bottom()));
+        let button = ui.interact(rect, ui.scope_id().with(name), Sense::click());
+        let color = if tab == now || button.hovered() { c.text } else { c.muted };
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, fonts::bold(13.5), color);
+        if tab == now {
+            let mark = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max);
+            ui.painter().rect_filled(mark, CornerRadius::ZERO, c.text);
+        }
+        if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            clicked = Some(tab);
+        }
+    }
+    clicked
+}
+
+/// Beğenince kapağın üstünde beliren başparmak.
+/// Ortalama hız şarkıdan şarkıya biraz oynuyor (129, 257…); bilinen adıyla yazalım.
+pub(super) fn nominal(kbps: u32) -> u32 {
+    [128, 256].into_iter().find(|name| kbps.abs_diff(*name) <= name / 16).unwrap_or(kbps)
+}
+
+fn big_thumb(ui: &Ui, cover: Rect, t: f32) {
+    // Hızla büyür, biraz taşıp yerine oturur, sonunda solar.
+    let grown = egui::emath::easing::back_out((t * 3.0).min(1.0));
+    let shown = 1.0 - ((t - 0.65) / 0.35).max(0.0);
+    let center = cover.center() - vec2(0.0, 14.0 * (1.0 - shown));
+    let radius = (cover.width() * 0.17).clamp(40.0, 84.0);
+    burst(ui, center, radius, (t * 1.25).min(1.0));
+    let ground = Color32::from_black_alpha((170.0 * shown) as u8);
+    ui.painter().circle_filled(center, radius * grown, ground);
+    if t > 0.08 {
+        let size = (radius * 0.55).round() * 2.0;
+        let color = Color32::WHITE.gamma_multiply(shown);
+        icons::paint(ui, icons::LIKE_ON, center, size, color);
+    }
+}
+
+/// Çubuktaki bir simgenin hâli.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// Basılabilir ama öne çıkmaz; fare gelince parlar.
+    Quiet,
+    On,
+    /// Açık ve simgesinin dolu hâli var; ayrıca noktaya gerek yok.
+    Filled,
+    /// Şimdilik basılamaz.
+    Waiting,
+}
+
+fn bar_icon(ui: &Ui, name: &str, icon: Icon, rect: Rect, hint: &str, look: Look) -> Response {
+    let c = colors();
+    let button = ui.interact(rect, ui.scope_id().with(name), Sense::click());
+    let color = match look {
+        Look::On | Look::Filled => c.accent,
+        Look::Waiting => c.over(80),
+        Look::Quiet if button.hovered() => c.text,
+        Look::Quiet => c.quiet(),
+    };
+    icon_shape(ui, &button, icon, half(rect.width()), color);
+    if look == Look::On {
+        // Açık olduğu yalnızca renkten anlaşılmasın.
+        ui.painter().circle_filled(rect.center_bottom() - vec2(0.0, 4.0), 1.75, color);
+    }
+    button.on_hover_text(hint)
+}
+
+const PLAY: f32 = 40.0;
+
+/// Çubuğun baş düğmesi; dolu zeminli tek düğme o.
+pub(super) fn play_button(ui: &mut Ui, phase: &Phase, center: Pos2) -> bool {
+    let c = colors();
+    let id = ui.scope_id().with("play");
+    let button = ui.interact(Rect::from_center_size(center, vec2(PLAY, PLAY)), id, Sense::click());
+    let over = ui.ctx().animate_bool_with_time(id.with("over"), button.hovered(), 0.12);
+    let held = if button.is_pointer_button_down_on() { 2.0 } else { 0.0 };
+    ui.painter().circle_filled(center, PLAY / 2.0 + 1.5 * over - held, c.text);
+    let hint = match phase {
+        Phase::Loading => {
+            spinner(ui, center, 20.0, c.inverse());
+            "Açılıyor"
+        }
+        Phase::Playing => {
+            icons::paint(ui, icons::PAUSE, center, 24.0, c.inverse());
+            "Duraklat"
+        }
+        _ => {
+            icons::paint(ui, icons::PLAY, center, 24.0, c.inverse());
+            "Oynat"
+        }
+    };
+    button.on_hover_text(hint).clicked()
+}
+
+/// Önceki (`side` -1) ve sonraki (1) şarkı.
+pub(super) fn skip_button(ui: &Ui, side: f32, center: Pos2, enabled: bool) -> bool {
+    let c = colors();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let rect = Rect::from_center_size(center, vec2(BUTTON, BUTTON));
+    let button = ui.interact(rect, ui.scope_id().with(("skip", side > 0.0)), sense);
+    if button.hovered() && enabled {
+        ui.painter().circle_filled(center, BUTTON / 2.0, c.over(28));
+    }
+    let color = if enabled { c.text } else { c.over(70) };
+    let (icon, hint) = if side > 0.0 { (icons::NEXT, "Sonraki") } else { (icons::PREVIOUS, "Önceki") };
+    icons::paint(ui, icon, center, 22.0, color);
+    button.on_hover_text(hint).clicked()
+}
+
+/// İlerleme çizgisinde farenin durduğu yerin süresi.
+fn time_bubble(ui: &Ui, line: Rect, at: f32, time: String) {
+    let c = colors();
+    let layer = LayerId::new(Order::Tooltip, ui.scope_id().with("time"));
+    let painter = ui.ctx().layer_painter(layer);
+    let text = painter.layout_no_wrap(time, fonts::regular(13.0), c.text);
+    let size = text.size() + vec2(16.0, 8.0);
+    let half = size.x / 2.0 + 8.0;
+    let x = (line.left() + line.width() * at).clamp(line.left() + half, line.right() - half);
+    let rect = Rect::from_center_size(pos2(x, line.center().y - 12.0 - size.y / 2.0), size);
+    painter.rect(rect, CornerRadius::same(6), c.raised, Stroke::new(1.0, c.over(28)), StrokeKind::Outside);
+    painter.galley(rect.min + vec2(8.0, 4.0), text, c.text);
+    if ui.input(|i| i.pointer.is_moving()) {
+        ui.ctx().request_repaint_after(Duration::from_millis(16)); // fareyi geriden izlemesin
+    }
+}

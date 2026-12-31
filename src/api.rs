@@ -1,0 +1,715 @@
+//! YouTube Music'in web sitesinin kullandığı iç API ("InnerTube") ile konuşur.
+//!
+//! Resmi bir belgesi yok; site hangi JSON'u gönderip alıyorsa biz de onu yapıyoruz.
+//! Bu dosya yalnızca soruyor; yanıtları `parse.rs` okuyor.
+
+use std::collections::hash_map::RandomState;
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::feed::{Card, Feed, Link};
+use crate::login::Keeper;
+use crate::lyrics::Lyrics;
+use crate::parse::*;
+use crate::session::{ORIGIN, Session};
+
+/// Kendimizi sunucuya hangi uygulama olarak tanıttığımız: adı ve sürümü.
+const WEB: (&str, &str) = ("WEB_REMIX", "1.20261201.01.00");
+/// Zamanlı şarkı sözlerini yalnızca telefon uygulamasına veriyor.
+const PHONE: (&str, &str) = ("ANDROID_MUSIC", "7.21.50");
+/// "Beğendiğiniz müzikler" listesinin sabit kimliği.
+pub const LIKED: &str = "VLLM";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub seconds: Option<u32>,
+    pub thumb: Option<String>,
+    /// `None`: sayfada yazmıyordu.
+    pub rating: Option<Rating>,
+    /// Kitaplıkta mı? `None`: bilinmiyor ya da eklenemez (klip, podcast…).
+    pub saved: Option<bool>,
+    pub origin: Option<Origin>,
+}
+
+/// Satırı bulunduğu yerden çıkarmaya yarayan anahtar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Origin {
+    /// Kendi çalma listemizdeki yeri.
+    List(String),
+    History(String),
+}
+
+/// Çalma listesi, albüm ya da podcast.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Playlist {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumb: Option<String>,
+}
+
+impl Playlist {
+    pub fn is_album(&self) -> bool {
+        self.id.starts_with("MPREb_")
+    }
+}
+
+#[derive(Default)]
+pub struct PlaylistPage {
+    /// Sayfanın kendi başlığı; yalnızca ilk sayfada gelir.
+    pub header: Option<(Playlist, Details)>,
+    pub tracks: Vec<Track>,
+    /// Liste 100 şarkıdan uzunsa sonraki sayfanın anahtarı.
+    pub next: Option<String>,
+}
+
+/// Listeyle neler yapılabileceği; kendi sayfasından öğreniliyor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    /// Çalma, paylaşma ve kitaplığa ekleme bununla yapılıyor; albümde sayfanın
+    /// kimliğinden farklı.
+    pub playlist: Option<String>,
+    /// Kitaplıkta mı? Kendi listelerimizde yok.
+    pub saved: Option<bool>,
+    /// Bizim listemizse değiştirebileceğimiz alanlar.
+    pub own: Option<Fields>,
+}
+
+/// Bir çalma listesinin kullanıcının yazdığı alanları.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fields {
+    pub title: String,
+    pub about: String,
+    pub privacy: Privacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Privacy {
+    Public,
+    /// Yalnızca bağlantısı olan görür.
+    Unlisted,
+    Private,
+}
+
+impl Privacy {
+    pub const ALL: [(Self, &str); 3] =
+        [(Self::Private, "Gizli"), (Self::Unlisted, "Liste dışı"), (Self::Public, "Herkese açık")];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Public => "PUBLIC",
+            Self::Unlisted => "UNLISTED",
+            Self::Private => "PRIVATE",
+        }
+    }
+}
+
+/// "Listeye ekle" penceresindeki seçeneklerden biri.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub list: Playlist,
+    /// Şarkı bu listede var mı?
+    pub contains: bool,
+    /// Ekleme ve çıkarma isteklerinin gövdesi; YouTube hazır veriyor.
+    pub add: Value,
+    pub remove: Option<Value>,
+}
+
+/// Radyonun havası: "Popüler", "Keşif", "Rock"…
+#[derive(Clone, Debug, PartialEq)]
+pub struct Station {
+    pub title: String,
+    pub list: String,
+    pub params: Option<String>,
+}
+
+/// Aramada neyin arandığı.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    All,
+    Songs,
+    Videos,
+    Albums,
+    Artists,
+    Playlists,
+    Podcasts,
+    Episodes,
+    /// Yalnızca kullanıcının kitaplığında.
+    Library,
+}
+
+impl Kind {
+    pub const ALL: [(Self, &str); 9] = [
+        (Self::All, "Tümü"),
+        (Self::Songs, "Şarkılar"),
+        (Self::Videos, "Videolar"),
+        (Self::Albums, "Albümler"),
+        (Self::Artists, "Sanatçılar"),
+        (Self::Playlists, "Oynatma listeleri"),
+        (Self::Podcasts, "Podcast'ler"),
+        (Self::Episodes, "Bölümler"),
+        (Self::Library, "Kitaplığım"),
+    ];
+
+    /// Sitenin süzgeç düğmelerinin gönderdiği değerler.
+    fn params(self) -> Option<&'static str> {
+        Some(match self {
+            Self::All => return None,
+            Self::Songs => "EgWKAQIIAWoKEAkQBRAKEAMQBA==",
+            Self::Videos => "EgWKAQIQAWoSEAUQAxAOEAQQCRAKEBAQFRAR",
+            Self::Albums => "EgWKAQIYAWoSEAUQAxAOEAQQCRAKEBAQFRAR",
+            Self::Artists => "EgWKAQIgAWoSEAUQAxAOEAQQCRAKEBAQFRAR",
+            Self::Playlists => "EgeKAQQoAEABahIQBRADEA4QBBAJEAoQEBAVEBE=",
+            Self::Podcasts => "EgWKAQJQAWoSEAUQCRADEA4QBBAKEBAQFRAR",
+            Self::Episodes => "EgWKAQJIAWoSEAUQCRADEA4QBBAKEBAQFRAR",
+            Self::Library => "agIYBA==",
+        })
+    }
+}
+
+/// Arama kutusuna yazarken çıkanlar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Suggestion {
+    Query { text: String, searched_before: bool },
+    Card(Box<Card>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    /// "@resul" gibi; kanalı olmayan hesapta boş.
+    pub handle: String,
+    pub photo: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rating {
+    None,
+    Liked,
+    Disliked,
+}
+
+/// Çalan şarkının yanında gelenler.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extras {
+    /// Çalma sırası; radyo istendiyse benzer şarkılar.
+    pub tracks: Vec<Track>,
+    /// Sözlerin ve "Benzer" sekmesinin sayfa kimlikleri.
+    pub lyrics: Option<String>,
+    pub related: Option<String>,
+    pub rating: Option<Rating>,
+    pub stations: Vec<Station>,
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    /// Google oturumu artık geçerli değil.
+    SignedOut,
+    Other(String),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SignedOut => f.write_str("Oturumun süresi dolmuş. Yeniden giriş yap."),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Kopyalaması ucuz; her arka plan işi kendi kopyasını alır.
+#[derive(Clone)]
+pub struct Client {
+    pub agent: ureq::Agent,
+    pub login: Arc<Keeper>,
+    /// Varsa 256 kbps iste.
+    pub high_quality: bool,
+}
+
+// Okuma istekleri
+impl Client {
+    pub fn search(&self, query: &str, kind: Kind) -> Result<Feed, ApiError> {
+        let mut body = json!({ "query": query });
+        if let Some(params) = kind.params() {
+            body["params"] = json!(params);
+        }
+        let page = self.post("search", "", body)?;
+        Ok(if kind == Kind::All { parse_mixed(&page) } else { Feed::parse(&page) })
+    }
+
+    pub fn more_results(&self, token: &str) -> Result<Feed, ApiError> {
+        Ok(Feed::parse(&self.post("search", &continuation(token), json!({}))?))
+    }
+
+    /// Kutu boşken eski aramalar, doluyken tamamlamalar.
+    pub fn suggest(&self, text: &str) -> Result<Vec<Suggestion>, ApiError> {
+        let page = self.post("music/get_search_suggestions", "", json!({ "input": text }))?;
+        Ok(parse_suggestions(&page))
+    }
+
+    /// Hesabın adı ve resmi. Premium olup olmadığını `resolver::has_premium` buluyor.
+    pub fn profile(&self) -> Result<Profile, ApiError> {
+        let page = self.post("account/account_menu", "", json!({}))?;
+        let account = first(&page, "activeAccountHeaderRenderer").ok_or(ApiError::SignedOut)?;
+        Ok(Profile {
+            name: joined(account.pointer("/accountName/runs")),
+            handle: joined(account.pointer("/channelHandle/runs")),
+            photo: largest(account.pointer("/accountPhoto/thumbnails")),
+        })
+    }
+
+    pub fn feed(&self, link: &Link) -> Result<Feed, ApiError> {
+        let mut body = json!({ "browseId": link.id });
+        if let Some(params) = &link.params {
+            body["params"] = json!(params);
+        }
+        Ok(Feed::parse(&self.post("browse", "", body)?))
+    }
+
+    pub fn more_shelves(&self, token: &str) -> Result<Feed, ApiError> {
+        Ok(Feed::parse(&self.post("browse", &continuation(token), json!({}))?))
+    }
+
+    /// Şarkının sırası, sözleri ve beğeni durumu. `list` verilirse o liste (ya da radyo) da gelir.
+    pub fn extras(&self, video: Option<&str>, list: Option<&str>) -> Result<Extras, ApiError> {
+        let mut body = json!({ "isAudioOnly": true });
+        for (name, value) in [("videoId", video), ("playlistId", list)] {
+            if let Some(value) = value {
+                body[name] = json!(value);
+            }
+        }
+        Ok(parse_extras(&self.post("next", "", body)?))
+    }
+
+    pub fn station(&self, station: &Station) -> Result<Extras, ApiError> {
+        let mut body = json!({ "isAudioOnly": true, "playlistId": station.list });
+        if let Some(params) = &station.params {
+            body["params"] = json!(params);
+        }
+        Ok(parse_extras(&self.post("next", "", body)?))
+    }
+
+    /// Varsa hangi satırın ne zaman söylendiğiyle birlikte.
+    pub fn lyrics(&self, id: &str) -> Result<Option<Lyrics>, ApiError> {
+        let body = json!({ "browseId": id });
+        // Telefon uygulaması gibi, girişsiz soruyoruz; çerezler yalnızca siteye gider.
+        if let Ok(page) = self.send(PHONE, None, "browse", "", body.clone())
+            && let Some(lyrics) = Lyrics::timed(&page)
+        {
+            return Ok(Some(lyrics));
+        }
+        Ok(Lyrics::plain(&self.post("browse", "", body)?))
+    }
+
+    /// Şarkıya emeği geçenler: "Yazar" -> "Thomas Bangalter\nGuy-Manuel…"
+    pub fn credits(&self, video: &str) -> Result<Vec<(String, String)>, ApiError> {
+        let body = json!({ "browseId": format!("MPTC{video}") });
+        Ok(parse_credits(&self.post("browse", "", body)?))
+    }
+
+    /// Kitaplıktaki çalma listeleri; "Beğendiğiniz müzikler" her zaman başta.
+    pub fn playlists(&self) -> Result<Vec<Playlist>, ApiError> {
+        let body = json!({ "browseId": "FEmusic_liked_playlists" });
+        let mut page = self.post("browse", "", body)?;
+        if !is_signed_in(&page) {
+            return Err(ApiError::SignedOut);
+        }
+        let mut playlists = parse_playlists(&page);
+        // Bu sayfa eski tip devam anahtarı kullanıyor; adres satırında gidiyor.
+        for _ in 0..40 {
+            let Some(token) = first(&page, "nextContinuationData")
+                .and_then(|data| data["continuation"].as_str())
+                .map(str::to_owned)
+            else {
+                break;
+            };
+            page = self.post("browse", &continuation(&token), json!({}))?;
+            playlists.extend(parse_playlists(&page));
+        }
+
+        let liked = match playlists.iter().position(|p| p.id == LIKED) {
+            Some(at) => playlists.remove(at),
+            None => Playlist {
+                id: LIKED.into(),
+                title: "Beğendiğiniz müzikler".into(),
+                ..Playlist::default()
+            },
+        };
+        playlists.insert(0, liked);
+        Ok(playlists)
+    }
+
+    pub fn playlist(&self, id: &str) -> Result<PlaylistPage, ApiError> {
+        Ok(parse_page(&self.post("browse", "", json!({ "browseId": id }))?))
+    }
+
+    pub fn next_page(&self, token: &str) -> Result<PlaylistPage, ApiError> {
+        Ok(parse_page(&self.post("browse", "", json!({ "continuation": token }))?))
+    }
+
+    /// Listenin bütün sayfaları.
+    pub fn whole_playlist(&self, id: &str) -> Result<Vec<Track>, ApiError> {
+        let mut page = self.playlist(id)?;
+        let mut tracks = std::mem::take(&mut page.tracks);
+        while let Some(token) = page.next {
+            page = self.next_page(&token)?;
+            tracks.append(&mut page.tracks);
+        }
+        Ok(tracks)
+    }
+
+    /// Şarkının ses dosyaları. Adresleri karıştırılmış gelir, `solver` çözer.
+    pub fn player(&self, id: &str, signature_timestamp: u32) -> Result<Value, ApiError> {
+        let playback = json!({
+            "html5Preference": "HTML5_PREF_WANTS",
+            "signatureTimestamp": signature_timestamp,
+        });
+        let body = json!({
+            "videoId": id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "playbackContext": { "contentPlaybackContext": playback },
+        });
+        self.post("player", "", body)
+    }
+}
+
+// Hesapta bir şey değiştiren istekler
+impl Client {
+    pub fn rate(&self, video: &str, rating: Rating) -> Result<(), ApiError> {
+        let endpoint = match rating {
+            Rating::None => "like/removelike",
+            Rating::Liked => "like/like",
+            Rating::Disliked => "like/dislike",
+        };
+        self.post(endpoint, "", json!({ "target": { "videoId": video } })).map(|_| ())
+    }
+
+    /// Şarkıyı kitaplığa ekler ya da çıkarır. Bunun anahtarı şarkının menüsünde geliyor
+    /// ve uzun; her satırda saklamak yerine gerekince soruyoruz.
+    pub fn save_track(&self, video: &str, saved: bool) -> Result<(), ApiError> {
+        let page = self.post("next", "", json!({ "videoId": video, "isAudioOnly": true }))?;
+        let token = library_token(&page, saved)
+            .ok_or_else(|| ApiError::Other("Bu şarkı kitaplığa eklenemiyor".into()))?;
+        self.feedback(&token)
+    }
+
+    /// Albümü, podcast'i ya da başkasının listesini kitaplığa ekler, çıkarır.
+    pub fn save_list(&self, playlist: &str, saved: bool) -> Result<(), ApiError> {
+        let endpoint = if saved { "like/like" } else { "like/removelike" };
+        self.post(endpoint, "", json!({ "target": { "playlistId": playlist } })).map(|_| ())
+    }
+
+    pub fn subscribe(&self, channel: &str, on: bool) -> Result<(), ApiError> {
+        let endpoint = if on { "subscription/subscribe" } else { "subscription/unsubscribe" };
+        self.post(endpoint, "", json!({ "channelIds": [channel] })).map(|_| ())
+    }
+
+    /// Menülerdeki tek kullanımlık anahtarlar: kitaplığa ekle, geçmişten sil…
+    pub fn feedback(&self, token: &str) -> Result<(), ApiError> {
+        let page = self.post("feedback", "", json!({ "feedbackTokens": [token] }))?;
+        match page.pointer("/feedbackResponses/0/isProcessed").and_then(Value::as_bool) {
+            Some(false) => Err(refused()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Şarkıların (ya da bir listenin) eklenebileceği listeler.
+    pub fn choices(&self, what: &Addition) -> Result<Vec<Choice>, ApiError> {
+        let body = match what {
+            Addition::Videos(videos) => json!({ "videoIds": videos }),
+            Addition::List(list) => json!({ "playlistId": list }),
+        };
+        Ok(parse_choices(&self.post("playlist/get_add_to_playlist", "", body)?))
+    }
+
+    /// `body`: `Choice` içinde hazır gelen istek.
+    pub fn edit(&self, body: Value) -> Result<(), ApiError> {
+        let page = self.post("browse/edit_playlist", "", body)?;
+        match page["status"].as_str() {
+            None | Some("STATUS_SUCCEEDED") => Ok(()),
+            Some(_) => Err(refused()),
+        }
+    }
+
+    fn edit_list(&self, list: &str, actions: Value) -> Result<(), ApiError> {
+        self.edit(json!({ "playlistId": bare(list), "actions": actions }))
+    }
+
+    pub fn change_list(&self, list: &str, old: &Fields, new: &Fields) -> Result<(), ApiError> {
+        let actions = changes(old, new);
+        if actions.is_empty() { Ok(()) } else { self.edit_list(list, json!(actions)) }
+    }
+
+    pub fn remove_from_list(&self, list: &str, place: &str, video: &str) -> Result<(), ApiError> {
+        let action = json!({
+            "action": "ACTION_REMOVE_VIDEO", "setVideoId": place, "removedVideoId": video });
+        self.edit_list(list, json!([action]))
+    }
+
+    /// Şarkıyı `before` yerindekinin önüne, o yoksa listenin sonuna taşır.
+    pub fn move_in_list(&self, list: &str, place: &str, before: Option<&str>) -> Result<(), ApiError> {
+        let mut action = json!({ "action": "ACTION_MOVE_VIDEO_BEFORE", "setVideoId": place });
+        if let Some(before) = before {
+            action["movedSetVideoIdSuccessor"] = json!(before);
+        }
+        self.edit_list(list, json!([action]))
+    }
+
+    /// Yeni liste açar, sayfasının kimliğini döner.
+    pub fn create_list(&self, fields: &Fields, what: Option<&Addition>) -> Result<String, ApiError> {
+        /// İlk istekte bu kadarı gider, gerisi parça parça eklenir.
+        const PART: usize = 100;
+        let mut body = json!({
+            "title": fields.title,
+            "description": fields.about,
+            "privacyStatus": fields.privacy.code(),
+        });
+        let mut parts = match what {
+            Some(Addition::Videos(videos)) => videos.chunks(PART),
+            Some(Addition::List(list)) => {
+                body["sourcePlaylistId"] = json!(list);
+                [].chunks(PART)
+            }
+            None => [].chunks(PART),
+        };
+        if let Some(videos) = parts.next() {
+            body["videoIds"] = json!(videos);
+        }
+        let page = self.post("playlist/create", "", body)?;
+        let id = page["playlistId"].as_str().ok_or_else(refused)?;
+        for videos in parts {
+            let add = |video| json!({ "action": "ACTION_ADD_VIDEO", "addedVideoId": video });
+            self.edit_list(id, videos.iter().map(add).collect())?;
+        }
+        Ok(format!("VL{id}"))
+    }
+
+    pub fn delete_list(&self, list: &str) -> Result<(), ApiError> {
+        self.post("playlist/delete", "", json!({ "playlistId": bare(list) })).map(|_| ())
+    }
+
+    /// Şarkıyı hesabın dinleme geçmişine işler: sitenin çalmaya başlarken yaptığı bildirim.
+    pub fn note_play(&self, video: &str) -> Result<(), ApiError> {
+        let Some(session) = self.login.current() else { return Err(ApiError::SignedOut) };
+        let page = self.player(video, 0)?;
+        let url = page.pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl");
+        // Çerezleri göndereceğimiz adres gerçekten YouTube'un mu?
+        let url = url.and_then(Value::as_str).filter(|url| is_youtube(url)).ok_or_else(refused)?;
+        let (name, version) = WEB;
+        let url = format!("{url}&ver=2&c={name}&cver={version}&cpn={}", playback_id());
+        let request = signed(self.agent.get(url), &session);
+        request.call().map(|_| ()).map_err(unreachable)
+    }
+}
+
+/// "Listeye ekle" ile ne ekleniyor?
+#[derive(Clone, Debug, PartialEq)]
+pub enum Addition {
+    Videos(Vec<String>),
+    /// Bir albümün ya da listenin bütün şarkıları.
+    List(String),
+}
+
+impl Client {
+    /// Girişle sorar. Oturumun süresi dolmuşsa arkada yenileyip bir kez daha dener.
+    fn post(&self, endpoint: &str, query: &str, body: Value) -> Result<Value, ApiError> {
+        let Some(session) = self.login.current() else {
+            return self.send(WEB, None, endpoint, query, body);
+        };
+        match self.send(WEB, Some(&session), endpoint, query, body.clone()) {
+            Err(ApiError::SignedOut) => {
+                let session = self.login.renew(&session).ok_or(ApiError::SignedOut)?;
+                self.send(WEB, Some(&session), endpoint, query, body)
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn send(
+        &self,
+        (name, version): (&str, &str),
+        session: Option<&Session>,
+        endpoint: &str,
+        query: &str,
+        mut body: Value,
+    ) -> Result<Value, ApiError> {
+        body["context"] = json!({ "client": {
+            "clientName": name, "clientVersion": version, "hl": "tr", "gl": "TR" }});
+        let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false{query}");
+        let mut request = self.agent.post(url).header("Origin", ORIGIN);
+        if let Some(session) = session {
+            request = signed(request, session);
+        }
+        let page: Value = request
+            .send_json(body)
+            .map_err(unreachable)?
+            .body_mut()
+            .read_json()
+            .map_err(|e| ApiError::Other(format!("Yanıt okunamadı: {e}")))?;
+        // Süresi dolan oturuma çoğu sayfa hata vermiyor, girişsiz hâlini gösteriyor.
+        if session.is_some() && says_signed_out(&page) {
+            return Err(ApiError::SignedOut);
+        }
+        Ok(page)
+    }
+}
+
+fn signed<B>(request: ureq::RequestBuilder<B>, session: &Session) -> ureq::RequestBuilder<B> {
+    request
+        .header("Cookie", session.cookie_header())
+        .header("Authorization", session.authorization())
+        .header("X-Goog-AuthUser", "0")
+}
+
+fn unreachable(error: ureq::Error) -> ApiError {
+    match error {
+        ureq::Error::StatusCode(401) => ApiError::SignedOut,
+        e => ApiError::Other(format!("YouTube Music'e ulaşılamadı: {e}")),
+    }
+}
+
+fn refused() -> ApiError {
+    ApiError::Other("YouTube bu değişikliği kabul etmedi".into())
+}
+
+/// Bazı sayfaların devamı gövdede değil, adres satırında isteniyor.
+fn continuation(token: &str) -> String {
+    format!("&ctoken={token}&continuation={token}&type=next")
+}
+
+/// Sayfaların kimliği "VL" ile başlar, listenin kendisininki başlamaz.
+pub fn bare(list: &str) -> &str {
+    list.strip_prefix("VL").unwrap_or(list)
+}
+
+/// Listenin yalnızca değişen alanları.
+fn changes(old: &Fields, new: &Fields) -> Vec<Value> {
+    let mut actions = Vec::new();
+    if old.title != new.title {
+        actions.push(json!({ "action": "ACTION_SET_PLAYLIST_NAME", "playlistName": new.title }));
+    }
+    if old.about != new.about {
+        let action = "ACTION_SET_PLAYLIST_DESCRIPTION";
+        actions.push(json!({ "action": action, "playlistDescription": new.about }));
+    }
+    if old.privacy != new.privacy {
+        let privacy = new.privacy.code();
+        actions.push(json!({ "action": "ACTION_SET_PLAYLIST_PRIVACY", "playlistPrivacy": privacy }));
+    }
+    actions
+}
+
+fn is_youtube(url: &str) -> bool {
+    let host = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next());
+    host.is_some_and(|host| host == "youtube.com" || host.ends_with(".youtube.com"))
+}
+
+/// Her çalışın 16 harflik rastgele numarası.
+fn playback_id() -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    // `RandomState` her seferinde farklı başlar; ayrı bir rastgele sayı paketi gerekmiyor.
+    let random = [(); 2].map(|()| RandomState::new().build_hasher().finish());
+    let letters = random.iter().flat_map(|part| part.to_le_bytes());
+    letters.map(|byte| char::from(LETTERS[usize::from(byte % 64)])).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_only_go_to_youtube() {
+        assert!(is_youtube("https://s.youtube.com/api/stats/playback?x=1"));
+        for bad in [
+            "http://s.youtube.com/",
+            "https://youtube.com.kotu.example/",
+            "https://kotuyoutube.com/",
+            "https://kotu.example/?https://s.youtube.com/",
+        ] {
+            assert!(!is_youtube(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn playback_ids_differ() {
+        let (one, two) = (playback_id(), playback_id());
+        assert_eq!((one.len(), two.len()), (16, 16));
+        assert_ne!(one, two);
+    }
+
+    #[test]
+    fn only_changed_fields_are_sent() {
+        let old = Fields { title: "Yol".into(), about: String::new(), privacy: Privacy::Private };
+        assert!(changes(&old, &old).is_empty());
+        let new = Fields { title: "Uzun yol".into(), privacy: Privacy::Public, ..old.clone() };
+        let actions = changes(&old, &new);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["playlistName"], "Uzun yol");
+        assert_eq!(actions[1]["playlistPrivacy"], "PUBLIC");
+        assert_eq!((bare("VLPL1"), bare("OLAK")), ("PL1", "OLAK"));
+    }
+
+    fn signed_out() -> Client {
+        let login = Arc::new(Keeper::new(None));
+        Client { agent: crate::http_agent(), login, high_quality: true }
+    }
+
+    /// 125 şarkılık herkese açık bir liste: iki sayfa, giriş gerekmez.
+    #[test]
+    #[ignore = "internet ister"]
+    fn reads_a_long_public_playlist() {
+        let client = signed_out();
+        let one = client.playlist("VLPLexq5cxhVyKITAzYcI7dRChk6K2P0NfMw").unwrap();
+        let two = client.next_page(one.next.as_deref().expect("ikinci sayfa yok")).unwrap();
+        assert!(one.tracks.len() > 90 && two.tracks.len() > 10);
+        assert!(two.next.is_none());
+        assert!(one.tracks.iter().all(|t| t.seconds.is_some() && !t.artist.is_empty()));
+        assert!(matches!(client.playlists(), Err(ApiError::SignedOut)));
+    }
+
+    /// Aramanın bütün türleri, devam sayfası, öneriler, radyo havaları ve zamanlı sözler.
+    #[test]
+    #[ignore = "internet ister"]
+    fn everything_a_guest_can_read() {
+        let client = &signed_out();
+        std::thread::scope(|scope| {
+            for (kind, name) in Kind::ALL.into_iter().filter(|(kind, _)| *kind != Kind::Library) {
+                scope.spawn(move || {
+                    let feed = client.search("daft punk", kind).unwrap();
+                    let count = feed.shelves.iter().map(|shelf| shelf.items.len()).sum::<usize>();
+                    assert!(count >= 5, "{name}: {count}");
+                    assert_eq!(feed.top.is_some(), kind == Kind::All, "{name}");
+                    if kind == Kind::Songs {
+                        let more = client.more_results(&feed.next.expect("devamı yok")).unwrap();
+                        assert!(more.shelves[0].items.len() > 5);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                let found = client.suggest("daft").unwrap();
+                assert!(found.iter().any(|s| matches!(s, Suggestion::Query { .. })));
+                assert!(found.iter().any(|s| matches!(s, Suggestion::Card(_))));
+            });
+            scope.spawn(|| {
+                let id = "4D7u5KF7SP8";
+                let extras = client.extras(Some(id), Some(&format!("RDAMVM{id}"))).unwrap();
+                assert!(extras.stations.len() > 3 && extras.tracks.len() > 20);
+                let other = client.station(&extras.stations[1]).unwrap();
+                assert!(other.tracks.len() > 5);
+                let lyrics = client.lyrics(&extras.lyrics.expect("söz sayfası yok")).unwrap().unwrap();
+                assert!(lyrics.timed && lyrics.lines.len() > 20);
+                assert!(!client.credits(id).unwrap().is_empty());
+            });
+        });
+    }
+}
