@@ -96,6 +96,7 @@ pub fn colors() -> Colors {
 }
 
 /// Başka bir thread'de seçilmiş renkleri bu thread'de de geçerli kılar.
+#[cfg(windows)]
 pub fn adopt(colors: Colors) {
     CURRENT.set(colors);
 }

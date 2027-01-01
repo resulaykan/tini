@@ -236,6 +236,7 @@ pub fn radius(side: f32) -> f32 {
 }
 
 /// Kapağı bu thread'de indirir; belleğe alınmaz, sayfaların kapaklarına karışmaz.
+#[cfg(windows)]
 pub fn fetch(agent: &ureq::Agent, url: &str, pixels: u32) -> Option<Picture> {
     load(agent, &Key { url: sized(url, pixels), pixels, circle: false })
 }

@@ -11,6 +11,9 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -234,7 +237,7 @@ impl Download {
     fn append(&self, bytes: &[u8], at: &mut u64) -> Result<(), String> {
         let mut rest = bytes;
         while !rest.is_empty() {
-            let n = self.file.seek_write(rest, *at).map_err(|e| format!("diske yazılamadı: {e}"))?;
+            let n = write_at(&self.file, rest, *at).map_err(|e| format!("diske yazılamadı: {e}"))?;
             rest = &rest[n..];
             *at += n as u64;
         }
@@ -245,18 +248,50 @@ impl Download {
     }
 }
 
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
+    #[cfg(windows)]
+    {
+        file.seek_write(bytes, offset)
+    }
+    #[cfg(unix)]
+    {
+        file.write_at(bytes, offset)
+    }
+}
+
+fn read_at(file: &File, out: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(windows)]
+    {
+        file.seek_read(out, offset)
+    }
+    #[cfg(unix)]
+    {
+        file.read_at(out, offset)
+    }
+}
+
 fn temp_file(path: &Path) -> io::Result<File> {
-    const ATTRIBUTE_TEMPORARY: u32 = 0x100; // mümkünse diske hiç yazma, önbellekte tut
-    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .share_mode(0)
-        .attributes(ATTRIBUTE_TEMPORARY)
-        .custom_flags(DELETE_ON_CLOSE)
-        .open(path)
+    #[cfg(windows)]
+    {
+        const ATTRIBUTE_TEMPORARY: u32 = 0x100; // mümkünse diske hiç yazma, önbellekte tut
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .attributes(ATTRIBUTE_TEMPORARY)
+            .custom_flags(DELETE_ON_CLOSE)
+            .open(path)
+    }
+    #[cfg(unix)]
+    {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+        // Unix'te açık dosyayı hemen unlink edince süreç çökse bile çekirdek dosyayı siler.
+        let _ = std::fs::remove_file(path);
+        Ok(file)
+    }
 }
 
 /// Aynı parçayı sunuculardan kısa arayla ister, ilk yanıt vereni kullanır.
@@ -363,7 +398,7 @@ impl Read for Reader {
         if n == 0 {
             return Ok(0);
         }
-        let n = self.download.file.seek_read(&mut out[..n], pos)?;
+        let n = read_at(&self.download.file, &mut out[..n], pos)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -505,7 +540,8 @@ mod tests {
     fn temporary_file_disappears() {
         let path = std::env::temp_dir().join(format!("tini-deneme-{}", std::process::id()));
         let file = temp_file(&path).unwrap();
-        file.seek_write(b"abc", 0).unwrap();
+        write_at(&file, b"abc", 0).unwrap();
+        #[cfg(windows)]
         assert!(path.exists());
         drop(file);
         assert!(!path.exists());

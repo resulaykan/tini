@@ -34,6 +34,7 @@ const USER_AGENT: &str = "Mozilla/5.0";
 /// `web_music`: yalnızca YouTube Music'e sor. Hem 256 kbps orada, hem ~2 saniye kazandırıyor.
 const SIGNED_IN_ARGS: &str = "youtube:formats=missing_pot;player_client=web_music";
 
+#[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Adresin nereden geldiği, denenme sırasıyla.
@@ -287,7 +288,9 @@ fn run_yt_dlp(
         .transpose()
         .map_err(|e| format!("Çerez dosyası yazılamadı: {e}"))?;
 
-    let node = Tool::Node.own(&session::data_dir());
+    let node = Tool::Node
+        .own(&session::data_dir())
+        .or_else(|| Tool::Node.on_path());
     let node = node.map_or_else(|| "node".into(), |exe| format!("node:{}", exe.display()));
     let mut command = Command::new(exe);
     command

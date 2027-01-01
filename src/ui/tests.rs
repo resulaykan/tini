@@ -91,7 +91,7 @@ impl Stage {
         let start = Instant::now();
         let damage = self.renderer.damage(size, 1.0, output.shapes);
         let primitives = self.ctx.tessellate(self.renderer.shapes_in(&damage), 1.0);
-        let mut canvas = Canvas { pixels: &mut self.canvas, width: size.0 };
+        let mut canvas = Canvas { pixels: &mut self.canvas, width: size.0, top: 0 };
         for area in &damage {
             self.renderer.paint(&mut canvas, *area, self.app.background(), 1.0, &primitives);
         }
@@ -198,7 +198,7 @@ impl Stage {
         let background = self.app.background();
         let mut whole = vec![0; self.canvas.len()];
         let everything = crate::raster::Area { x0: 0, y0: 0, x1: size.0 as i32, y1: size.1 as i32 };
-        let mut canvas = Canvas { pixels: &mut whole, width: size.0 };
+        let mut canvas = Canvas { pixels: &mut whole, width: size.0, top: 0 };
         self.renderer.paint(&mut canvas, everything, background, 1.0, &primitives);
         let far = |a: &[u32], b: &[u32], limit: i32| {
             let part = |pixel: u32, i: usize| i32::from(pixel.to_be_bytes()[i]);

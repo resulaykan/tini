@@ -19,7 +19,9 @@ pub struct Icon {
 
 macro_rules! icons {
     ($($name:ident $file:literal)*) => {
-        $(pub const $name: Icon = Icon { name: $file, svg: include_str!(concat!("../icons/", $file, ".svg")) };)*
+        // Birkaçı yalnızca bir sistemde çiziliyor; ötekinde boşta kalınca derleyici uyarmasın.
+        $(#[allow(dead_code)]
+        pub const $name: Icon = Icon { name: $file, svg: include_str!(concat!("../icons/", $file, ".svg")) };)*
         #[cfg(test)]
         const ALL: &[Icon] = &[$($name),*];
     };

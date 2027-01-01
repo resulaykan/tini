@@ -108,7 +108,7 @@ impl Painter {
         let damage = self.renderer.damage((pixels[0], pixels[1]), self.scale, output.shapes);
         if !damage.is_empty() {
             let primitives = self.ctx.tessellate(self.renderer.shapes_in(&damage), self.scale);
-            let mut canvas = Canvas { pixels: &mut self.pixels, width: pixels[0] };
+            let mut canvas = Canvas { pixels: &mut self.pixels, width: pixels[0], top: 0 };
             for area in &damage {
                 self.renderer.paint(&mut canvas, *area, colors().raised, self.scale, &primitives);
             }

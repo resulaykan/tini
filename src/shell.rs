@@ -10,23 +10,40 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Pos2, Ui, ViewportCommand, ViewportId, ViewportInfo, ViewportState};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+#[cfg(windows)]
 use windows::core::{HSTRING, w};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowAttributesExtMacOS;
+#[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowId};
 
+#[cfg(windows)]
+pub type NativeWindow = HWND;
+#[cfg(target_os = "macos")]
+pub type NativeWindow = *mut std::ffi::c_void;
+
 use crate::gpu::Gpu;
 use crate::memory;
-use crate::raster::{Canvas, Renderer};
+#[cfg(not(target_os = "macos"))]
+use crate::raster::Canvas;
+use crate::raster::Renderer;
+#[cfg(target_os = "macos")]
+use crate::strips::Strips;
 
 /// İşlemciyle çizerken, animasyonlarda bile saniyede en çok ~60 kare.
 const FRAME: Duration = Duration::from_millis(16);
@@ -70,7 +87,7 @@ pub trait Screen {
     fn background(&self) -> Color32;
     fn wants_gpu(&self) -> bool;
     fn graphics_changed(&mut self, now: Graphics);
-    fn window_created(&mut self, window: HWND);
+    fn window_created(&mut self, window: NativeWindow);
     /// Pencerenin geçen seferki yeri ve boyu.
     fn placement(&self) -> Option<memory::Window>;
     fn window_moved(&mut self, window: memory::Window);
@@ -86,8 +103,10 @@ struct Repaint {
 pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> Result<(), String> {
     let event_loop = EventLoop::with_user_event().build().map_err(|e| e.to_string())?;
     let ctx = Context::default();
-    // SAFETY: yalnızca kullanıcının fare ayarını okuyor.
+    #[cfg(windows)]
     let double_click = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+    #[cfg(not(windows))]
+    let double_click = 0.5;
     ctx.options_mut(|options| {
         // egui'de Ctrl+Q hazır geliyor; pencere yanlışlıkla kapanmasın.
         options.quit_shortcuts.clear();
@@ -111,6 +130,7 @@ pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> R
         lively: None,
         gpu_failed: false,
         expected_redraw: false,
+        placement_dirty: false,
         placement: memory::Window { size: [0.0; 2], position: None, maximized: false },
         error: None,
     };
@@ -118,8 +138,13 @@ pub fn run<S: Screen>(options: Options, create: impl FnOnce(&Context) -> S) -> R
     shell.error.map_or(Ok(()), Err)
 }
 
+#[cfg(not(target_os = "macos"))]
+type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
+#[cfg(target_os = "macos")]
+type Surface = Strips;
+
 enum Output {
-    Cpu(softbuffer::Surface<Rc<Window>, Rc<Window>>),
+    Cpu(Surface),
     Gpu(Box<Gpu>),
 }
 
@@ -132,6 +157,8 @@ struct Open {
     visible: bool,
     /// Kapatıldı ama uygulama saatin yanındaki simgede çalışmaya devam ediyor.
     hidden: bool,
+    /// Başka pencereler bütünüyle örtüyor ya da ekran kilitli. Şimdilik yalnızca macOS söylüyor.
+    covered: bool,
     /// İlk gösterilişinde ekranı kaplasın.
     maximize: bool,
 }
@@ -139,6 +166,11 @@ struct Open {
 impl Open {
     fn is_away(&self) -> bool {
         self.hidden || self.window.is_minimized() == Some(true)
+    }
+
+    /// Çizilse de kimse görmeyecek mi? Klavye ondaysa örtülü olsa da çiziliyor.
+    fn is_unseen(&self) -> bool {
+        self.is_away() || (self.covered && self.visible && !self.window.has_focus())
     }
 }
 
@@ -159,6 +191,8 @@ struct Shell<S> {
     gpu_failed: bool,
     /// Çizimi biz mi istedik, yoksa Windows mu (pencerenin üstü açıldı vb.)?
     expected_redraw: bool,
+    /// Pencere taşındı ya da boyu değiştiyse konum okunur (macOS'ta her karede `is_zoomed` pahalı).
+    placement_dirty: bool,
     /// Uygulamaya en son bildirilen yer ve boy.
     placement: memory::Window,
     error: Option<String>,
@@ -222,11 +256,24 @@ impl<S: Screen> Shell<S> {
             .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(min_width, min_height))
             .with_window_icon(self.options.icon.clone())
-            // Başlık çubuğunu kendimiz çiziyoruz; gölge ve kenara yapışma Windows'tan.
-            .with_decorations(false)
-            .with_undecorated_shadow(true)
             // İlk kare hazır olmadan gösterme, yoksa beyaz bir kutu yanıp söner.
             .with_visible(false);
+        #[cfg(windows)]
+        {
+            attributes = attributes
+                .with_decorations(false)
+                .with_undecorated_shadow(true);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS'ta şeffaf/gizli başlık çubuğu: doğal yuvarlak köşe, gölge ve kenardan boyutlandırma.
+            attributes = attributes
+                .with_decorations(true)
+                .with_title_hidden(true)
+                .with_titlebar_transparent(true)
+                .with_titlebar_buttons_hidden(true)
+                .with_fullsize_content_view(true);
+        }
         if let Some([x, y]) = self.placement.position {
             attributes = attributes.with_position(PhysicalPosition::new(x, y));
         }
@@ -240,7 +287,7 @@ impl<S: Screen> Shell<S> {
             Some(1024), // harf atlasının genişliği; küçük olunca bellekte az yer tutuyor
         );
         let maximize = self.placement.maximized;
-        Ok(Open { output: None, input, window, size: (0, 0), visible: false, hidden: false, maximize })
+        Ok(Open { output: None, input, window, size: (0, 0), visible: false, hidden: false, covered: false, maximize })
     }
 
     /// Ayara göre işlemci ya da ekran kartı çizicisini hazırlar; zaten doğruysa dokunmaz.
@@ -248,8 +295,10 @@ impl<S: Screen> Shell<S> {
         let Some(open) = &mut self.open else { return Ok(()) };
         self.gpu_failed &= self.screen.wants_gpu();
         let gpu = self.screen.wants_gpu() && !self.gpu_failed;
-        if matches!((&open.output, gpu), (Some(Output::Gpu(_)), true) | (Some(Output::Cpu(_)), false))
-        {
+        if matches!(
+            (&open.output, gpu),
+            (Some(Output::Gpu(_)), true) | (Some(Output::Cpu(_)), false)
+        ) {
             return Ok(());
         }
         open.output = None; // yenisi pencereyi devralmadan eskisi bırakmalı
@@ -261,10 +310,7 @@ impl<S: Screen> Shell<S> {
                 Ok(gpu) => {
                     self.screen.graphics_changed(Graphics::Gpu(gpu.name.clone()));
                     open.output = Some(Output::Gpu(Box::new(gpu)));
-                    // Ekran 144 Hz ise animasyonlar da 144 kare aksın.
-                    let rate = open.window.current_monitor();
-                    let rate = rate.and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000);
-                    self.pace = Duration::from_secs_f64(1000.0 / f64::from(rate.max(30_000)));
+                    self.pace = monitor_pace(&open.window);
                     return Ok(());
                 }
                 Err(e) => {
@@ -275,15 +321,22 @@ impl<S: Screen> Shell<S> {
         } else if !self.gpu_failed {
             self.screen.graphics_changed(Graphics::Cpu);
         }
-        let context = softbuffer::Context::new(open.window.clone()).map_err(|e| e.to_string())?;
-        let surface = softbuffer::Surface::new(&context, open.window.clone());
-        open.output = Some(Output::Cpu(surface.map_err(|e| e.to_string())?));
+        #[cfg(target_os = "macos")]
+        let surface = Strips::new(&open.window)?;
+        #[cfg(not(target_os = "macos"))]
+        let surface = {
+            let context = softbuffer::Context::new(open.window.clone()).map_err(|e| e.to_string())?;
+            softbuffer::Surface::new(&context, open.window.clone()).map_err(|e| e.to_string())?
+        };
+        open.output = Some(Output::Cpu(surface));
         Ok(())
     }
 
     fn schedule(&mut self, after: Duration) {
         let Some(at) = Instant::now().checked_add(after) else { return };
-        let lively = self.lively.is_some_and(|since| since.elapsed() < LIVELY);
+        let gpu = cfg!(target_os = "macos")
+            && self.open.as_ref().is_some_and(|o| matches!(o.output, Some(Output::Gpu(_))));
+        let lively = gpu || self.lively.is_some_and(|since| since.elapsed() < LIVELY);
         let pace = if lively { self.pace } else { self.pace.max(FRAME) };
         let at = at.max(self.last_frame + pace);
         self.next_frame = Some(self.next_frame.map_or(at, |next| next.min(at)));
@@ -294,6 +347,9 @@ impl<S: Screen> Shell<S> {
         let Some(open) = self.open.as_ref().filter(|open| open.visible && !open.is_away()) else {
             return;
         };
+        if cfg!(target_os = "macos") && matches!(open.output, Some(Output::Gpu(_))) {
+            self.pace = monitor_pace(&open.window);
+        }
         let mut now = self.placement;
         now.maximized = open.window.is_maximized();
         if !now.maximized {
@@ -309,7 +365,9 @@ impl<S: Screen> Shell<S> {
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         self.draw(event_loop);
-        self.notice_placement();
+        if std::mem::take(&mut self.placement_dirty) {
+            self.notice_placement();
+        }
         match self.screen.wish() {
             Some(Wish::Show) => self.show(),
             Some(Wish::Quit) => event_loop.exit(),
@@ -324,6 +382,8 @@ impl<S: Screen> Shell<S> {
             return event_loop.exit();
         };
         open.window.set_visible(false);
+        #[cfg(target_os = "macos")]
+        crate::video::hide_overlay();
         open.hidden = true;
         open.output = None; // görünmeyen pencerenin resmi bellekte durmasın
         self.renderer.forget();
@@ -339,13 +399,20 @@ impl<S: Screen> Shell<S> {
             open.window.set_minimized(false);
         }
         if open.visible {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                unsafe extern "C" {
+                    fn tini_macos_activate_app();
+                }
+                tini_macos_activate_app();
+            }
             open.window.focus_window();
         }
         self.schedule(Duration::ZERO);
     }
 
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
-        let away = self.open.as_ref().is_some_and(Open::is_away);
+        let away = self.open.as_ref().is_some_and(Open::is_unseen);
         if let Some(open) = self.open.as_mut().filter(|open| !away && open.maximize) {
             open.maximize = false;
             open.window.set_maximized(true);
@@ -365,6 +432,8 @@ impl<S: Screen> Shell<S> {
         let (Some(width), Some(height), false) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height), away)
         else {
+            #[cfg(target_os = "macos")]
+            crate::video::hide_overlay();
             let output = self.ctx.run_logic(&input, |ctx| self.screen.logic(ctx));
             let commands = output.viewport_commands.into_values().flatten().collect();
             return self.obey(event_loop, commands);
@@ -397,38 +466,67 @@ impl<S: Screen> Shell<S> {
                 gpu.paint(&damage, background, scale, &primitives)
             });
             gpu.free_textures(&output.textures_delta);
+            #[cfg(target_os = "macos")]
+            if gpu.take_missed() {
+                self.renderer.forget();
+                // Örtülü pencerede denemenin anlamı yok; açılınca zaten yeniden çiziliyor.
+                if !open.covered {
+                    self.ctx.request_repaint_after(FRAME);
+                }
+            }
             if let Err(e) = painted {
                 // Sürücü güncellendi, kart uykuya geçti… Sonraki kareyi işlemci çizsin.
                 self.gpu_failed = true;
-                self.screen.graphics_changed(Graphics::Failed(e.message()));
+                self.screen.graphics_changed(Graphics::Failed(e.to_string()));
                 open.output = None;
                 self.ctx.request_repaint();
             }
         } else if let Some(Output::Cpu(surface)) = &mut open.output {
-            if resized && let Err(e) = surface.resize(width, height) {
-                self.error = Some(e.to_string());
-                return event_loop.exit();
-            }
-            let Ok(mut buffer) = surface.buffer_mut() else { return };
-            if buffer.age() != 1 {
-                self.renderer.forget(); // tamponda önceki kare yok
-            }
-            let damage = self.renderer.damage(size, scale, output.shapes);
-            if !damage.is_empty() {
-                let shapes = self.renderer.shapes_in(&damage);
-                let primitives = self.ctx.tessellate(shapes, scale);
-                let mut canvas = Canvas { pixels: &mut buffer, width: size.0 };
-                for area in &damage {
-                    self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (width, height);
+                if resized {
+                    surface.resize(open.size, open.window.scale_factor());
                 }
-                let changed = damage.iter().map(|area| softbuffer::Rect {
-                    x: area.x0 as u32,
-                    y: area.y0 as u32,
-                    width: NonZeroU32::new((area.x1 - area.x0) as u32).unwrap_or(width),
-                    height: NonZeroU32::new((area.y1 - area.y0) as u32).unwrap_or(height),
-                });
-                if buffer.present_with_damage(&changed.collect::<Vec<_>>()).is_err() {
-                    self.renderer.forget();
+                let damage = self.renderer.damage(size, scale, output.shapes);
+                if !damage.is_empty() {
+                    let primitives = self.ctx.tessellate(self.renderer.shapes_in(&damage), scale);
+                    let renderer = &self.renderer;
+                    let painted = surface.draw(&damage, |canvas, area| {
+                        renderer.paint(canvas, area, background, scale, &primitives);
+                    });
+                    if !painted {
+                        self.renderer.forget();
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if resized && let Err(e) = surface.resize(width, height) {
+                    self.error = Some(e.to_string());
+                    return event_loop.exit();
+                }
+                let Ok(mut buffer) = surface.buffer_mut() else { return };
+                if buffer.age() != 1 {
+                    self.renderer.forget(); // tamponda önceki kare yok
+                }
+                let damage = self.renderer.damage(size, scale, output.shapes);
+                if !damage.is_empty() {
+                    let shapes = self.renderer.shapes_in(&damage);
+                    let primitives = self.ctx.tessellate(shapes, scale);
+                    let mut canvas = Canvas { pixels: &mut buffer, width: size.0, top: 0 };
+                    for area in &damage {
+                        self.renderer.paint(&mut canvas, *area, background, scale, &primitives);
+                    }
+                    let changed = damage.iter().map(|area| softbuffer::Rect {
+                        x: area.x0 as u32,
+                        y: area.y0 as u32,
+                        width: NonZeroU32::new((area.x1 - area.x0) as u32).unwrap_or(width),
+                        height: NonZeroU32::new((area.y1 - area.y0) as u32).unwrap_or(height),
+                    });
+                    if buffer.present_with_damage(&changed.collect::<Vec<_>>()).is_err() {
+                        self.renderer.forget();
+                    }
                 }
             }
         }
@@ -452,6 +550,30 @@ impl<S: Screen> Shell<S> {
         if commands.contains(&ViewportCommand::Close) {
             return self.close(event_loop);
         }
+        #[cfg(target_os = "macos")]
+        let commands: Vec<ViewportCommand> = {
+            let mut want_drag = false;
+            let rest = commands
+                .into_iter()
+                .filter(|cmd| {
+                    if matches!(cmd, ViewportCommand::StartDrag) {
+                        want_drag = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if want_drag {
+                unsafe {
+                    unsafe extern "C" {
+                        fn tini_macos_start_window_drag();
+                    }
+                    tini_macos_start_window_drag();
+                }
+            }
+            rest
+        };
         let mut ignored = Vec::new();
         egui_winit::process_viewport_commands(
             &self.ctx,
@@ -490,22 +612,56 @@ fn crosses(state: &ViewportState, to: Option<Pos2>) -> bool {
 
 /// Adresi kullanıcının tarayıcısında açar.
 pub fn browse(address: &str) {
-    let address = HSTRING::from(address);
-    // SAFETY: bütün yazılar çağrı bitene kadar yaşıyor. Açılamazsa yapacak bir şey yok.
-    unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
+    #[cfg(windows)]
+    {
+        let address = HSTRING::from(address);
+        // SAFETY: bütün yazılar çağrı bitene kadar yaşıyor. Açılamazsa yapacak bir şey yok.
+        unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(address).spawn();
+    }
 }
 
-fn native_window(window: &Window) -> Result<HWND, String> {
+#[cfg(windows)]
+fn native_window(window: &Window) -> Result<NativeWindow, String> {
     match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
         RawWindowHandle::Win32(handle) => Ok(HWND(handle.hwnd.get() as *mut _)),
         _ => Err("pencere tanınmadı".into()),
     }
 }
 
+#[cfg(target_os = "macos")]
+fn native_window(window: &Window) -> Result<NativeWindow, String> {
+    match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
+        RawWindowHandle::AppKit(handle) => Ok(handle.ns_view.as_ptr()),
+        _ => Err("pencere tanınmadı".into()),
+    }
+}
+
+/// Ekranın gerçek yenileme hızına (60 / 120 / 144 / 165 Hz) uygun kare aralığı.
+fn monitor_pace(window: &Window) -> Duration {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_view) = native_window(window) {
+            unsafe extern "C" {
+                fn tini_macos_screen_max_fps(ns_view: *mut std::ffi::c_void) -> i32;
+            }
+            let fps = unsafe { tini_macos_screen_max_fps(ns_view) };
+            if fps >= 30 {
+                return Duration::from_secs_f64(1.0 / f64::from(fps));
+            }
+        }
+    }
+    let rate = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000);
+    Duration::from_secs_f64(1000.0 / f64::from(rate.max(30_000)))
+}
+
 pub(crate) fn start_gpu(window: &Window, renderer: &Renderer) -> Result<Gpu, String> {
-    let mut gpu = Gpu::new(native_window(window)?).map_err(|e| e.message())?;
+    let mut gpu = Gpu::new(native_window(window)?).map_err(|e| e.to_string())?;
     for (id, image, smooth) in renderer.images() {
-        gpu.upload(id, image, smooth).map_err(|e| e.message())?;
+        gpu.upload(id, image, smooth).map_err(|e| e.to_string())?;
     }
     Ok(gpu)
 }
@@ -538,9 +694,13 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let WindowEvent::RedrawRequested = event {
-            if !std::mem::take(&mut self.expected_redraw) {
+            let expected = std::mem::take(&mut self.expected_redraw);
+            #[cfg(not(target_os = "macos"))]
+            if !expected {
                 self.renderer.forget();
             }
+            #[cfg(target_os = "macos")]
+            let _ = expected;
             return self.frame(event_loop);
         }
         let event = match event {
@@ -553,8 +713,16 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
         let response = open.input.on_window_event(&open.window, &event);
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
+            WindowEvent::Moved(_) => self.placement_dirty = true,
+            WindowEvent::Occluded(covered) => {
+                open.covered = covered;
+                self.schedule(Duration::ZERO);
+            }
             // Kenardan çekerken içerik pencereyle birlikte büyüsün.
-            WindowEvent::Resized(_) => self.frame(event_loop),
+            WindowEvent::Resized(_) => {
+                self.placement_dirty = true;
+                self.frame(event_loop);
+            }
             WindowEvent::CursorMoved { .. } if response.repaint => {
                 let to = open.input.egui_input().events.iter().rev().find_map(|event| match event {
                     egui::Event::PointerMoved(to) => Some(*to),
@@ -583,7 +751,7 @@ impl<S: Screen> ApplicationHandler<Repaint> for Shell<S> {
                 self.next_frame = None;
                 match &self.open {
                     // Görünmeyen pencereye RedrawRequested gelmez, onu kendimiz çağırıyoruz.
-                    Some(open) if !open.is_away() && open.visible => {
+                    Some(open) if !open.is_unseen() && open.visible => {
                         self.expected_redraw = true;
                         open.window.request_redraw();
                     }

@@ -155,9 +155,18 @@ pub fn parse_extras(page: &Value) -> Extras {
     let panel = first(page, "playlistPanelRenderer");
     let rows = panel.and_then(|p| p["contents"].as_array()).into_iter().flatten();
     let tracks = rows.filter_map(|row| {
-        // Klibi de olan şarkılar sarmalanmış gelir; asıl olan ilki.
-        let wrapped = row.pointer("/playlistPanelVideoWrapperRenderer/primaryRenderer");
-        parse_queue_row(wrapped.unwrap_or(row).get("playlistPanelVideoRenderer")?)
+        // Klibi de olan şarkılar sarmalanmış gelir; asıl olan ilki, karşılığı klibi.
+        let wrapper = row.get("playlistPanelVideoWrapperRenderer");
+        let primary = wrapper.and_then(|w| w.get("primaryRenderer")).unwrap_or(row);
+        let mut track = parse_queue_row(primary.get("playlistPanelVideoRenderer")?)?;
+        if let Some(counterpart) = wrapper.and_then(|w| {
+            w.pointer("/counterpart/0/counterpartRenderer/playlistPanelVideoRenderer/videoId")
+                .and_then(Value::as_str)
+        }) && counterpart != track.id
+        {
+            track.video_id = Some(counterpart.to_owned());
+        }
+        Some(track)
     });
     let mut links = Vec::new();
     all(page, "browseEndpoint", &mut links);
@@ -195,11 +204,17 @@ fn parse_station(chip: &Value) -> Option<Station> {
 }
 
 fn parse_queue_row(row: &Value) -> Option<Track> {
+    let video_type = row
+        .pointer(
+            "/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType",
+        )
+        .and_then(Value::as_str);
     let mut track = Track {
         id: row["videoId"].as_str()?.to_owned(),
         title: joined(row.pointer("/title/runs")),
         seconds: parse_duration(&joined(row.pointer("/lengthText/runs"))),
         thumb: largest(row.pointer("/thumbnail/thumbnails")),
+        is_video: matches!(video_type, Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC")),
         ..Track::default()
     };
     let details = row.pointer("/longBylineText/runs").and_then(Value::as_array);
@@ -758,5 +773,64 @@ mod tests {
         assert_eq!(parse_spoken_duration(" • 7 dk. 8 sn."), Some(428));
         assert_eq!(parse_spoken_duration("1 sa. 2 dk."), Some(3720));
         assert_eq!(parse_spoken_duration("483 görüntüleme"), None);
+    }
+
+    #[test]
+    fn counterpart_video_id_is_extracted_from_wrapper() {
+        let page = json!({
+            "playlistPanelRenderer": {
+                "contents": [{
+                    "playlistPanelVideoWrapperRenderer": {
+                        "primaryRenderer": {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "ATV_123",
+                                "title": { "runs": [plain("Instant Crush")] },
+                                "lengthText": { "runs": [plain("5:37")] }
+                            }
+                        },
+                        "counterpart": [{
+                            "counterpartRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "OMV_456"
+                                }
+                            }
+                        }]
+                    }
+                }]
+            }
+        });
+        let extras = parse_extras(&page);
+        assert_eq!(extras.tracks.len(), 1);
+        assert_eq!(extras.tracks[0].id, "ATV_123");
+        assert_eq!(extras.tracks[0].video_id.as_deref(), Some("OMV_456"));
+        assert!(!extras.tracks[0].is_video);
+    }
+
+    #[test]
+    fn music_video_type_flags_real_videos() {
+        let row = |id: &str, kind: &str| json!({
+            "playlistPanelVideoRenderer": {
+                "videoId": id,
+                "title": { "runs": [plain("Test")] },
+                "navigationEndpoint": {
+                    "watchEndpoint": {
+                        "watchEndpointMusicSupportedConfigs": {
+                            "watchEndpointMusicConfig": { "musicVideoType": kind }
+                        }
+                    }
+                }
+            }
+        });
+        let page = json!({
+            "playlistPanelRenderer": {
+                "contents": [
+                    row("A", "MUSIC_VIDEO_TYPE_OMV"),
+                    row("B", "MUSIC_VIDEO_TYPE_UGC"),
+                    row("C", "MUSIC_VIDEO_TYPE_ATV")
+                ]
+            }
+        });
+        let tracks = parse_extras(&page).tracks;
+        assert_eq!(tracks.iter().map(|t| t.is_video).collect::<Vec<_>>(), [true, true, false]);
     }
 }

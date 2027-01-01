@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 use crate::api::Track;
@@ -76,15 +77,26 @@ pub fn counts(listened: f64, length: Option<u32>) -> bool {
 
 /// Şu an, yerel saatle.
 pub fn now() -> i64 {
-    // SAFETY: ikisi de yalnızca saati okuyor.
-    let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
-    let seconds = |t: windows::Win32::Foundation::SYSTEMTIME| {
-        day_number(i32::from(t.wYear), u32::from(t.wMonth), u32::from(t.wDay)) * DAY
-            + i64::from(t.wHour) * 3600
-            + i64::from(t.wMinute) * 60
-    };
-    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
-    unix as i64 + seconds(local) - seconds(utc)
+    #[cfg(windows)]
+    {
+        // SAFETY: ikisi de yalnızca saati okuyor.
+        let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
+        let seconds = |t: windows::Win32::Foundation::SYSTEMTIME| {
+            day_number(i32::from(t.wYear), u32::from(t.wMonth), u32::from(t.wDay)) * DAY
+                + i64::from(t.wHour) * 3600
+                + i64::from(t.wMinute) * 60
+        };
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        unix as i64 + seconds(local) - seconds(utc)
+    }
+    #[cfg(unix)]
+    {
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()) as libc::time_t;
+        let mut local: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: `unix` ve `local` geçerli işaretçiler; thread-safe `localtime_r`.
+        unsafe { libc::localtime_r(&unix, &mut local) };
+        unix as i64 + local.tm_gmtoff as i64
+    }
 }
 
 fn file() -> PathBuf {
@@ -237,6 +249,7 @@ fn bars(plays: &[&Play], period: Period, now: i64) -> Vec<Bar> {
 
 /// 1 Ocak 1970'ten bu güne kaç gün var? (Howard Hinnant'ın takvim hesabı: yıl marttan
 /// başlatılınca artık gün sona düşüyor, ayların uzunluğu düzgün bir sıraya giriyor.)
+#[cfg(any(windows, test))]
 fn day_number(year: i32, month: u32, day: u32) -> i64 {
     let year = i64::from(year) - i64::from(month <= 2);
     let era = year.div_euclid(400);

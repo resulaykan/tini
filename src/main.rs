@@ -1,14 +1,19 @@
 // Yayın derlemesinde arkada boş bir konsol penceresi açılmasın.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Arayüz testleri yalnızca Windows'ta çalışıyor; onların yardımcıları öbüründe boşta kalıyor.
+#![cfg_attr(all(test, not(windows)), allow(dead_code))]
 
 mod alarm;
 mod api;
 mod app;
 mod autostart;
+#[cfg(target_os = "macos")]
+mod brave;
 mod covers;
 mod discord;
 mod equalizer;
 mod feed;
+#[cfg(windows)]
 mod flyout;
 mod fonts;
 mod gpu;
@@ -23,6 +28,8 @@ mod mark;
 mod media;
 mod memory;
 mod mixes;
+#[cfg(target_os = "macos")]
+mod pages;
 mod parse;
 mod player;
 mod raster;
@@ -36,17 +43,25 @@ mod spectrum;
 mod stash;
 mod stats;
 mod stream;
+#[cfg(target_os = "macos")]
+mod strips;
 mod tempo;
 mod theme;
 mod translate;
 mod tray;
 mod ui;
 mod update;
+#[cfg(target_os = "macos")]
+mod video;
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use winit::window::Icon;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static MEMORY: pages::Pages = pages::Pages;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();

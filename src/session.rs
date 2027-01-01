@@ -15,6 +15,9 @@ use wry::cookie::{Cookie, Expiration};
 
 pub const ORIGIN: &str = "https://music.youtube.com";
 const TEMP_PREFIX: &str = "cerez-";
+/// Oturum Brave'den alındıysa çerezlerin sonunda durur; yenilerken de oraya bakılır.
+#[cfg(target_os = "macos")]
+const BRAVE_MARK: &str = "# Kaynak: Brave\n";
 
 pub struct Session {
     /// Çerezler, yt-dlp'nin de okuduğu Netscape biçiminde.
@@ -38,6 +41,18 @@ impl Session {
         }
         let session = Self { jar };
         (session.api_key().is_some() && session.get("LOGIN_INFO").is_some()).then_some(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn from_brave(cookies: &[Cookie<'_>]) -> Option<Self> {
+        let mut session = Self::from_cookies(cookies)?;
+        session.jar.push_str(BRAVE_MARK);
+        Some(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_from_brave(&self) -> bool {
+        self.jar.ends_with(BRAVE_MARK)
     }
 
     pub fn load() -> Option<Self> {
@@ -146,11 +161,22 @@ pub fn data_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("TINI_DATA") {
         return custom.into();
     }
-    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("Tini")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("Tini")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support"))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("Tini")
+    }
 }
 
 /// Windows'un kullanıcı hesabına bağlı şifrelemesi.
+#[cfg(windows)]
 mod dpapi {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
@@ -209,6 +235,95 @@ mod dpapi {
             LocalFree(Some(HLOCAL(blob.pbData.cast())));
             copy
         }
+    }
+}
+
+/// macOS için kullanıcıya özel (0600 izinli) anahtar + SHA-256 akış şifreleme ve MAC doğrulaması.
+#[cfg(target_os = "macos")]
+mod dpapi {
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use sha2::{Digest, Sha256};
+
+    const MAGIC: &[u8; 4] = b"TN01";
+
+    fn key_file() -> PathBuf {
+        super::data_dir().join(".anahtar")
+    }
+
+    fn machine_key() -> Option<[u8; 32]> {
+        let path = key_file();
+        if let Ok(bytes) = fs::read(&path)
+            && bytes.len() == 32
+        {
+            return bytes.try_into().ok();
+        }
+        let mut key = [0u8; 32];
+        fs::File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
+        fs::create_dir_all(super::data_dir()).ok()?;
+        fs::write(&path, key).ok()?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        Some(key)
+    }
+
+    fn keystream(key: &[u8; 32], nonce: &[u8; 16], len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut counter = 0u32;
+        while out.len() < len {
+            let mut h = Sha256::new();
+            h.update(key);
+            h.update(nonce);
+            h.update(counter.to_le_bytes());
+            out.extend_from_slice(&h.finalize());
+            counter = counter.wrapping_add(1);
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn mac(key: &[u8; 32], nonce: &[u8; 16], cipher: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"TINI-MAC-V1");
+        h.update(key);
+        h.update(nonce);
+        h.update(cipher);
+        h.finalize().into()
+    }
+
+    pub fn encrypt(data: &[u8]) -> Option<Vec<u8>> {
+        let key = machine_key()?;
+        let mut nonce = [0u8; 16];
+        fs::File::open("/dev/urandom").ok()?.read_exact(&mut nonce).ok()?;
+        let stream = keystream(&key, &nonce, data.len());
+        let cipher: Vec<u8> = data.iter().zip(stream).map(|(b, k)| b ^ k).collect();
+        let tag = mac(&key, &nonce, &cipher);
+        let mut out = Vec::with_capacity(4 + 16 + 32 + cipher.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&cipher);
+        Some(out)
+    }
+
+    pub fn decrypt(data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() < 4 + 16 + 32 || &data[..4] != MAGIC {
+            return None;
+        }
+        let key = machine_key()?;
+        let nonce: [u8; 16] = data[4..20].try_into().ok()?;
+        let tag: [u8; 32] = data[20..52].try_into().ok()?;
+        let cipher = &data[52..];
+        let expected = mac(&key, &nonce, cipher);
+        // Sabit zamanlı karşılaştırma
+        let diff = tag.iter().zip(expected.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            return None;
+        }
+        let stream = keystream(&key, &nonce, cipher.len());
+        Some(cipher.iter().zip(stream).map(|(b, k)| b ^ k).collect())
     }
 }
 

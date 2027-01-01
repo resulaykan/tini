@@ -83,6 +83,9 @@ impl App {
     fn look_panel(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let c = colors();
         let now = &self.settings;
+        #[cfg(target_os = "macos")]
+        label(ui, "Tema", "Otomatik, macOS'un açık/koyu seçimini izler.");
+        #[cfg(not(target_os = "macos"))]
         label(ui, "Tema", "Otomatik, Windows'un açık/koyu seçimini izler.");
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
         let themes = [(Theme::Auto, "Otomatik"), (Theme::Dark, "Koyu"), (Theme::Light, "Açık")];
@@ -237,6 +240,9 @@ impl App {
         label(ui, "Ses çıkışı", "Yalnızca Tını'yı etkiler; oyunlar ve diğer programlar aynı kalır.");
         let missing = self.player.astray();
         let name = match &now.speaker {
+            #[cfg(target_os = "macos")]
+            None => "macOS'ta ne seçiliyse".to_owned(),
+            #[cfg(not(target_os = "macos"))]
             None => "Windows'ta ne seçiliyse".to_owned(),
             Some(speaker) if missing => format!("{} (bağlı değil)", speaker.name),
             Some(speaker) => speaker.name.clone(),
@@ -247,7 +253,11 @@ impl App {
             // Seçili olan bağlı değilse de listede dursun.
             let gone = now.speaker.iter().filter(|s| !self.speakers.iter().any(|other| other.id == s.id));
             let named = self.speakers.iter().chain(gone).map(|s| (Some(s), s.name.as_str()));
-            for (speaker, name) in [(None, "Windows'ta ne seçiliyse")].into_iter().chain(named) {
+            #[cfg(target_os = "macos")]
+            let system_default = "macOS'ta ne seçiliyse";
+            #[cfg(not(target_os = "macos"))]
+            let system_default = "Windows'ta ne seçiliyse";
+            for (speaker, name) in [(None, system_default)].into_iter().chain(named) {
                 let id = |speaker: Option<&Speaker>| speaker.map(|speaker| speaker.id.clone());
                 let on = id(speaker) == id(now.speaker.as_ref());
                 if dropdown_item(ui, name, on, button.rect.width() - 14.0) && !on {
@@ -303,7 +313,11 @@ impl App {
             "Bilgisayar açılınca Tını'nın penceresi de açılır. Arka planda çalışma açık olsaydı \
              yalnızca saatin yanında beklerdi."
         };
-        if option(ui, "Windows açılınca başla", about, self.autostart) {
+        #[cfg(target_os = "macos")]
+        let autostart_label = "macOS açılınca başla";
+        #[cfg(not(target_os = "macos"))]
+        let autostart_label = "Windows açılınca başla";
+        if option(ui, autostart_label, about, self.autostart) {
             actions.push(Action::Autostart(!self.autostart));
         }
         let about = match &self.discord_status {
@@ -334,6 +348,9 @@ impl App {
             Graphics::Gpu(name) => (
                 GOOD,
                 format!("Çizen: {name}"),
+                #[cfg(target_os = "macos")]
+                "Apple Metal. Ekranın kendi yenileme hızında (60–165 Hz) donanım hızlandırmalı çizer.",
+                #[cfg(not(target_os = "macos"))]
                 "Direct3D 11. Kapatırsan belleğin tamamı uygulama yeniden açılınca boşalır.",
             ),
             Graphics::Failed(why) => {
@@ -359,6 +376,15 @@ impl App {
             if self.account == Account::SignedOut && primary_button(ui, "Oturum aç") {
                 actions.push(Action::SignIn);
             }
+            #[cfg(target_os = "macos")]
+            if self.account == Account::SignedOut && crate::brave::is_installed() {
+                ui.add_space(12.0);
+                let about = "Google bu pencereyi reddederse: Brave'de açık olan YouTube Music oturumunu kullanır.";
+                let row = label(ui, "Brave ile giriş", about);
+                if outlined(ui, row.right_center(), Align2::RIGHT_CENTER, "Brave ile giriş").0 {
+                    actions.push(Action::SignInWithBrave);
+                }
+            }
             return;
         }
         let profile = self.profile.clone().unwrap_or_default();
@@ -383,6 +409,9 @@ impl App {
             premium_badge(ui, row.right_center(), Align2::RIGHT_CENTER);
         }
         ui.add_space(10.0);
+        #[cfg(target_os = "macos")]
+        let about = "Oturumun yalnızca bu bilgisayarda, kullanıcı hesabına özel şifrelenmiş durur.";
+        #[cfg(not(target_os = "macos"))]
         let about = "Oturumun yalnızca bu bilgisayarda, Windows hesabınla şifrelenmiş durur.";
         let row = label(ui, "Oturum", about);
         if outlined(ui, row.right_center(), Align2::RIGHT_CENTER, "Çıkış yap").0 {
@@ -403,11 +432,13 @@ impl App {
         ui.painter().galley(pos2(left, mark.top() + 36.0), version, c.muted);
 
         ui.add_space(4.0);
-        note(
-            ui,
-            "Windows için küçük bir YouTube Music istemcisi. Rust ile, tarayıcısız yazıldı. Kişisel \
-             bir proje; YouTube ya da Google ile bağlantısı yok.",
-        );
+        #[cfg(target_os = "macos")]
+        let desc = "macOS için küçük bir YouTube Music istemcisi. Rust ile, tarayıcısız yazıldı. Kişisel \
+             bir proje; YouTube ya da Google ile bağlantısı yok.";
+        #[cfg(not(target_os = "macos"))]
+        let desc = "Windows için küçük bir YouTube Music istemcisi. Rust ile, tarayıcısız yazıldı. Kişisel \
+             bir proje; YouTube ya da Google ile bağlantısı yok.";
+        note(ui, desc);
         ui.add_space(18.0);
         self.renewal_row(ui, actions);
         ui.add_space(8.0);

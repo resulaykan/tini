@@ -37,8 +37,9 @@ mod search;
 mod repair;
 mod settings;
 mod stats;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;
+#[cfg(windows)]
 pub mod tray;
 mod widgets;
 
@@ -83,6 +84,8 @@ pub struct Look {
     follow: lyrics::Follow,
     /// Ses görselleştiricinin çubukları.
     spectrum: crate::spectrum::Spectrum,
+    /// Görselleştirici çubuklarının yuvarlak uçları.
+    bar_ends: Option<egui::TextureHandle>,
     dropdown: search::Dropdown,
 }
 
@@ -96,6 +99,11 @@ impl Look {
 impl App {
     pub(crate) fn draw(&mut self, ui: &mut Ui) -> Vec<Action> {
         theme::choose(ui.ctx(), &self.settings);
+        self.look.dropdown.rect = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.video_rect = None;
+        }
         let mut actions = Vec::new();
         self.shortcuts(ui, &mut actions);
 
@@ -141,9 +149,23 @@ impl App {
         window_edges(ui, window);
         self.dialog_view(ui, &mut actions);
 
+        #[cfg(target_os = "macos")]
+        {
+            let cutout = self.look.dropdown.rect.filter(|_| self.look.dropdown.open);
+            let can_show = self.video_mode
+                && self.player_page
+                && page >= 0.99
+                && self.dialog.is_none()
+                && !Popup::is_any_open(ui.ctx());
+            self.sync_video(can_show, cutout);
+            if can_show && self.video_player.status() != crate::video::Status::Ready {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
         if self.phase == Phase::Playing {
-            // Süre göstergesi için saniyede 4 kare yeter; arkada duruyorsa 1 kare.
-            let wait = if ui.input(|i| i.focused) { 250 } else { 1000 };
+            // Süre göstergesi için saniyede 2 kare yeter; arkada duruyorsa 1 kare.
+            let wait = if ui.input(|i| i.focused) { 500 } else { 1000 };
             ui.ctx().request_repaint_after(Duration::from_millis(wait));
         }
         actions
@@ -188,6 +210,10 @@ impl App {
             (Key::Q, Action::PlayerPage(!self.player_page)),
         ];
         actions.extend(simple.into_iter().filter(|(key, _)| pressed(*key)).map(|(_, action)| action));
+        #[cfg(target_os = "macos")]
+        if self.player_page && pressed(Key::V) {
+            actions.push(Action::VideoMode(!self.video_mode));
+        }
         if pressed(Key::R) {
             let repeat = self.settings.repeat.next();
             actions.push(Action::Change(Settings { repeat, ..self.settings.clone() }));
@@ -263,9 +289,17 @@ impl App {
             let small_sidebar = !self.settings.small_sidebar;
             actions.push(Action::Change(Settings { small_sidebar, ..self.settings.clone() }));
         }
+        let brand = Rect::from_min_max(pos2(bar.left() + 64.0, y - 18.0), pos2(bar.left() + 150.0, y + 18.0));
+        let brand_btn = ui
+            .interact(brand, ui.scope_id().with("brand_home"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Ana sayfa");
         logo(ui, pos2(bar.left() + 82.0, y), 13.0);
         let name = pos2(bar.left() + 102.0, y - 1.0);
         ui.painter().text(name, Align2::LEFT_CENTER, "Tını", fonts::bold(20.0), c.text);
+        if brand_btn.clicked() {
+            actions.push(Action::Go(Section::Home));
+        }
 
         if (self.pages.len() > 1 || self.player_page)
             && small_icon(ui, "back", icons::BACK, square(SIDEBAR + 6.0, 36.0), "Geri", c.text)
@@ -421,8 +455,18 @@ impl App {
                 if primary_button(ui, "Oturum aç") {
                     actions.push(Action::SignIn);
                 }
+                #[cfg(target_os = "macos")]
+                if crate::brave::is_installed() {
+                    ui.add_space(10.0);
+                    if outlined(ui, ui.cursor().min, Align2::LEFT_TOP, "Brave ile giriş").0 {
+                        actions.push(Action::SignInWithBrave);
+                    }
+                }
             }),
             Account::SigningIn => region(ui, "signing in", inside, |ui| {
+                #[cfg(target_os = "macos")]
+                let text = "Açılan pencerede girişi tamamla. Brave ile giriyorsan sorulan izinleri ver.";
+                #[cfg(not(target_os = "macos"))]
                 let text = "Açılan pencerede Google hesabınla giriş yap.";
                 ui.label(RichText::new(text).font(fonts::regular(13.5)).color(c.muted));
             }),

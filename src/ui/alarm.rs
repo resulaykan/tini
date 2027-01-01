@@ -132,7 +132,7 @@ impl App {
             ui,
             "Bilgisayar ve Tını açık kalmalı; ekran kapanabilir. Son 12 saatte Tını, bilgisayarın \
              kendiliğinden uyumasını engeller. Pencereyi kapatırsan saatin yanında bekler. Müzik \
-             başlamazsa Windows'un alarm sesi çalar.",
+             başlamazsa sistemin alarm sesi çalar.",
         );
     }
 }

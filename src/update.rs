@@ -20,13 +20,17 @@ pub const TELL_VERSION: &str = "--surum";
 pub const RESTARTED: &str = "--yeniden";
 
 /// Yalnızca hazır exe'lerin durduğu, herkese açık depo.
+#[cfg(windows)]
 const LATEST: &str = "https://api.github.com/repos/resulaykan/tini-indir/releases/latest";
+#[cfg(windows)]
 const HOME: &str = "https://github.com/resulaykan/tini-indir/releases/download/";
+#[cfg(windows)]
 const PACKAGE: &str = "Tini.exe";
 /// Her sürümde neyin değiştiği.
 pub const CHANGES: &str = "https://github.com/resulaykan/tini-indir/releases";
 
 /// Bundan yeni bir sürüm varsa onu döner.
+#[cfg(windows)]
 pub fn look(agent: &ureq::Agent) -> Result<Option<Release>, String> {
     // GitHub adını söylemeyen programa yanıt vermiyor.
     let answer = agent.get(LATEST).header("User-Agent", "Tini").call();
@@ -37,6 +41,12 @@ pub fn look(agent: &ureq::Agent) -> Result<Option<Release>, String> {
         .map_err(|e| format!("Yanıt okunamadı: {e}"))?;
     let release = Release::parse(&page, HOME, PACKAGE).ok_or("Yayımlanmış sürüm bulunamadı")?;
     Ok(Some(release).filter(|release| release.is_newer_than(Some(VERSION))))
+}
+
+/// Depoda Mac için hazır paket yok; orada yeni sürüm kaynaktan derleniyor.
+#[cfg(not(windows))]
+pub fn look(_agent: &ureq::Agent) -> Result<Option<Release>, String> {
+    Ok(None)
 }
 
 /// `exe`nin yerine yenisini koyar. Bir adım tutmazsa eskisi olduğu gibi kalır.

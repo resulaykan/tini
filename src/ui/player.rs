@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, LayerId, Order, Popup, PopupCloseBehavior, Pos2,
-    Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, LayerId, Mesh, Order, Popup,
+    PopupCloseBehavior, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
 use super::settings::{speed_text, tempo_controls};
@@ -49,7 +50,7 @@ impl App {
         // Boş yerine tıklanınca oynatıcı sayfası açılıp kapansın; düğmeler bunun üstünde.
         let ground = ui.interact(bar, ui.scope_id().with("ground"), Sense::click());
         let y = bar.center().y;
-        let total = track.seconds.map_or(0.0, f64::from);
+        let total = self.active_seconds().map_or(0.0, f64::from);
         let position = match self.scrub {
             Some(at) => f64::from(at) * total,
             None => self.position().min(total),
@@ -394,45 +395,188 @@ impl App {
         let moving = spectrum.follow(sound.as_ref(), rate, passed);
         let column = area.width() / BARS as f32;
         let width = (column * 0.6).round().max(2.0);
-        let shapes = spectrum.bars.iter().enumerate().map(|(i, bar)| {
+        let scale = ui.pixels_per_point();
+        let size = [(width * scale).round() as usize, bar_radius(width, scale) * 2];
+        let ends = self.look.bar_ends.take().filter(|ends| ends.resolution() == size);
+        let ends = self.look.bar_ends.insert(ends.unwrap_or_else(|| bar_ends(ui.ctx(), size)));
+        // Hepsi tek şekil: yeniden çizilecek yer 48 ayrı parça değil tek dikdörtgen oluyor.
+        let mut mesh = Mesh::with_texture(ends.id());
+        for (i, bar) in spectrum.bars.iter().enumerate() {
             let x = area.left() + column * (i as f32 + 0.5);
             // Ses yokken de ince bir çizgi kalsın; yeri belli olsun.
             let height = (area.height() * bar).max(2.0);
             let rect = Rect::from_center_size(pos2(x, area.bottom() - height / 2.0), vec2(width, height));
             let color = if *bar > 0.01 { c.accent } else { c.over(50) };
-            Shape::rect_filled(rect, CornerRadius::same((width / 2.0).min(3.0) as u8), color)
-        });
-        // Hepsi tek şekil: yeniden çizilecek yer 48 ayrı parça değil tek dikdörtgen oluyor.
-        ui.painter().add(Shape::Vec(shapes.collect()));
+            add_bar(&mut mesh, rect, color, scale);
+        }
+        ui.painter().add(Shape::mesh(mesh));
         if moving || sound.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            let gpu = cfg!(target_os = "macos") && matches!(self.graphics, crate::shell::Graphics::Gpu(_));
+            let step = if gpu { 16 } else { 33 };
+            ui.ctx().request_repaint_after(Duration::from_millis(step));
         }
     }
 
     pub(super) fn player_page_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let area = ui.max_rect().shrink2(vec2(PADDING + 8.0, 0.0));
         let Some(track) = self.current_track().cloned() else { return };
+        #[cfg(target_os = "macos")]
+        let theater = self.video_mode && self.video_theater;
+        #[cfg(not(target_os = "macos"))]
+        let theater = false;
+
         let panel = (area.width() * 0.42).clamp(380.0, 620.0);
-        let (left, right) = area.split_left_right_at_x(area.right() - panel);
+        let (left, right) = if theater {
+            (area, Rect::NOTHING)
+        } else {
+            area.split_left_right_at_x(area.right() - panel)
+        };
+
+        #[cfg(target_os = "macos")]
+        let show_video = self.video_mode;
+        #[cfg(not(target_os = "macos"))]
+        let show_video = false;
 
         let liked = self.just_liked(&track.id);
-        // Görselleştirici açıksa kapağın altında ona yer kalsın.
-        let below = if self.settings.visualizer { 84.0 } else { 0.0 };
-        let side = (left.width() - 48.0).min(left.height() - 64.0 - below).max(80.0).floor();
-        let cover = pos2(left.left() + (left.width() - 48.0) / 2.0, left.center().y - below / 2.0);
-        let cover = Rect::from_center_size(cover, vec2(side, side));
-        let button = ui.interact(cover, ui.scope_id().with("cover"), Sense::click());
-        let mut kit = kit!(self, actions);
-        kit.cover(ui, track.thumb.as_deref(), cover);
-        if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            kit.actions.push(Action::Toggle);
+        // Görselleştirici açıksa (ve video modunda değilse) kapağın altında ona yer kalsın.
+        let below = if self.settings.visualizer && !show_video { 84.0 } else { 0.0 };
+
+        #[cfg(target_os = "macos")]
+        let toggle_h = 44.0;
+        #[cfg(not(target_os = "macos"))]
+        let toggle_h = 0.0;
+
+        #[cfg(target_os = "macos")]
+        {
+            let center_x = if theater { left.center().x } else { left.left() + (left.width() - 48.0) / 2.0 };
+            let bar_y = left.top() + 26.0;
+            video_mode_bar(
+                ui,
+                pos2(center_x, bar_y),
+                self.video_mode,
+                self.video_theater,
+                self.video_missing,
+                actions,
+            );
         }
-        if let Some(t) = liked {
-            big_thumb(ui, cover, t);
+
+        if show_video {
+            #[cfg(target_os = "macos")]
+            {
+                let pad_r = if theater { 0.0 } else { 48.0 };
+                let avail_w = (left.width() - pad_r).max(160.0);
+                let avail_h = (left.height() - toggle_h - 40.0 - below).max(90.0);
+                let mut w = avail_w;
+                let mut h = (w * 9.0 / 16.0).floor();
+                if h > avail_h {
+                    h = avail_h.floor();
+                    w = (h * 16.0 / 9.0).floor();
+                }
+                let cx = if theater { left.center().x } else { left.left() + (left.width() - pad_r) / 2.0 };
+                let cy = left.top() + toggle_h + (left.height() - toggle_h - below) / 2.0;
+                let frame = Rect::from_center_size(pos2(cx.round(), cy.round()), vec2(w, h));
+                self.video_rect = Some(frame);
+
+                let c = colors();
+                let round = CornerRadius::same(12);
+                ui.painter().rect_filled(frame, round, Color32::from_rgb(13, 13, 15));
+                ui.painter().rect_stroke(frame, round, Stroke::new(1.0, c.over(22)), StrokeKind::Inside);
+
+                let av_status = self.video_player.status();
+                // Diyalog ya da açılır menü videoyu geçici gizlediyse siyah kutu yerine kapak görünsün.
+                if (self.dialog.is_some() || Popup::is_any_open(ui.ctx()))
+                    && matches!((&self.video_state, av_status), (Lazy::Ready(_), crate::video::Status::Ready))
+                {
+                    let mut kit = kit!(self, actions);
+                    let side = frame.height();
+                    let thumb = Rect::from_center_size(frame.center(), vec2(side, side));
+                    kit.cover(ui, track.thumb.as_deref(), thumb);
+                }
+                let mut retry_clicked = false;
+                let failed_msg = match (&self.video_state, av_status) {
+                    (Lazy::Missing(err), _) => Some(err.as_str()),
+                    (Lazy::Ready(_), crate::video::Status::Failed) => Some("Video oynatılamadı"),
+                    _ => None,
+                };
+                if let Some(err) = failed_msg {
+                    let center = frame.center();
+                    ui.painter().text(
+                        center - vec2(0.0, 14.0),
+                        Align2::CENTER_CENTER,
+                        err,
+                        fonts::regular(14.0),
+                        c.muted,
+                    );
+                    let retry = Rect::from_center_size(center + vec2(0.0, 20.0), vec2(124.0, 32.0));
+                    let r = ui.interact(retry, ui.scope_id().with("retry_video"), Sense::click());
+                    ui.painter().rect_filled(
+                        retry,
+                        CornerRadius::same(16),
+                        c.over(if r.hovered() { 34 } else { 20 }),
+                    );
+                    ui.painter().text(
+                        retry.center(),
+                        Align2::CENTER_CENTER,
+                        "Tekrar dene",
+                        fonts::bold(13.0),
+                        c.text,
+                    );
+                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        retry_clicked = true;
+                        actions.push(Action::RetryVideo);
+                    }
+                } else if !matches!((&self.video_state, av_status), (Lazy::Ready(_), crate::video::Status::Ready)) {
+                    spinner(ui, frame.center() - vec2(0.0, 12.0), 26.0, c.accent);
+                    ui.painter().text(
+                        frame.center() + vec2(0.0, 18.0),
+                        Align2::CENTER_CENTER,
+                        "Video yükleniyor…",
+                        fonts::regular(13.0),
+                        c.muted,
+                    );
+                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                }
+
+                // Tıklama alanı düğmeden sonra tanımlanır ki "Tekrar dene" tıklamasını çalmasın.
+                let button = ui.interact(frame, ui.scope_id().with("video"), Sense::click());
+                if !retry_clicked && button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    actions.push(Action::Toggle);
+                }
+
+                if let Some(t) = liked
+                    && av_status != crate::video::Status::Ready
+                {
+                    big_thumb(ui, frame, t);
+                }
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                self.video_rect = None;
+            }
+            let side = (left.width() - 48.0).min(left.height() - toggle_h - 64.0 - below).max(80.0).floor();
+            let cover = pos2(
+                left.left() + (left.width() - 48.0) / 2.0,
+                left.top() + toggle_h + (left.height() - toggle_h - below) / 2.0,
+            );
+            let cover = Rect::from_center_size(cover, vec2(side, side));
+            let button = ui.interact(cover, ui.scope_id().with("cover"), Sense::click());
+            let mut kit = kit!(self, actions);
+            kit.cover(ui, track.thumb.as_deref(), cover);
+            if button.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                kit.actions.push(Action::Toggle);
+            }
+            if let Some(t) = liked {
+                big_thumb(ui, cover, t);
+            }
+            if self.settings.visualizer {
+                let min = pos2(cover.left(), cover.bottom() + 20.0);
+                self.visualizer(ui, Rect::from_min_size(min, vec2(side, 64.0)));
+            }
         }
-        if self.settings.visualizer {
-            let min = pos2(cover.left(), cover.bottom() + 20.0);
-            self.visualizer(ui, Rect::from_min_size(min, vec2(side, 64.0)));
+
+        if theater {
+            return;
         }
 
         let (tabs, body) = right.split_top_bottom_at_y(right.top() + 60.0);
@@ -672,5 +816,166 @@ fn time_bubble(ui: &Ui, line: Rect, at: f32, time: String) {
     painter.galley(rect.min + vec2(8.0, 4.0), text, c.text);
     if ui.input(|i| i.pointer.is_moving()) {
         ui.ctx().request_repaint_after(Duration::from_millis(16)); // fareyi geriden izlemesin
+    }
+}
+
+/// Oynatıcı sayfasında Şarkı / Video geçiş kapsülü ve geniş ekran (tiyatro) düğmesi.
+#[cfg(target_os = "macos")]
+fn video_mode_bar(
+    ui: &Ui,
+    center: Pos2,
+    video_mode: bool,
+    theater: bool,
+    missing: bool,
+    actions: &mut Vec<Action>,
+) {
+    let c = colors();
+    const PILL_W: f32 = 156.0;
+    const PILL_H: f32 = 32.0;
+    let pill = Rect::from_center_size(center, vec2(PILL_W, PILL_H));
+    ui.painter().rect(
+        pill,
+        CornerRadius::same(16),
+        c.over(18),
+        Stroke::new(1.0, c.over(26)),
+        StrokeKind::Inside,
+    );
+
+    let (left, right) = pill.shrink(2.0).split_left_right_at_x(pill.center().x);
+    for (rect, label, is_video) in [(left, "Şarkı", false), (right, "Video", true)] {
+        let active = video_mode == is_video;
+        let enabled = !is_video || !missing;
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(rect, ui.scope_id().with(("vmode", is_video)), sense);
+        if active {
+            ui.painter().rect_filled(rect, CornerRadius::same(14), c.over(46));
+        } else if enabled && resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(14), c.over(18));
+        }
+        let font = if active { fonts::bold(13.0) } else { fonts::regular(13.0) };
+        let color = if !enabled {
+            c.over(64)
+        } else if active || resp.hovered() {
+            c.text
+        } else {
+            c.muted
+        };
+        ui.painter().text(rect.center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, label, font, color);
+        if !enabled {
+            resp.on_hover_text(crate::video::NO_VIDEO);
+        } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
+            actions.push(Action::VideoMode(is_video));
+        }
+    }
+
+    if video_mode {
+        let btn = Rect::from_center_size(pos2(pill.right() + 24.0, center.y), vec2(32.0, 32.0));
+        let resp = ui.interact(btn, ui.scope_id().with("vtheater"), Sense::click());
+        let bg = if theater {
+            c.over(42)
+        } else if resp.hovered() {
+            c.over(24)
+        } else {
+            c.over(14)
+        };
+        ui.painter().circle_filled(btn.center(), 16.0, bg);
+        let (icon, hint) = if theater {
+            (icons::RESTORE, "Normal görünüm")
+        } else {
+            (icons::MAXIMIZE, "Videoyu genişlet")
+        };
+        let color = if theater || resp.hovered() { c.text } else { c.muted };
+        icons::paint(ui, icon, btn.center(), 15.0, color);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+            actions.push(Action::VideoTheater(!theater));
+        }
+    }
+}
+
+// Görselleştirici saniyede 30 kez 48 çubuk çiziyor. egui'nin yuvarlak kutusu uzun, ince
+// üçgenlerden oluştuğu için işlemciye pahalı; biz yuvarlak uçları bir kez resme döküp her karede
+// çubuk başına üç dikdörtgen kopyalıyoruz: üst uç, gövde, alt uç.
+
+/// Uçların piksel yarıçapı.
+fn bar_radius(width: f32, scale: f32) -> usize {
+    (width / 2.0).min(3.5).mul_add(scale, 0.01).floor().max(1.0) as usize
+}
+
+/// Üst ve alt uç alt alta; arada kalan satırlar dolu.
+fn bar_ends(ctx: &Context, [width, height]: [usize; 2]) -> TextureHandle {
+    let radius = height as f32 / 2.0;
+    let flat = (width as f32 / 2.0 - radius).max(0.0);
+    let pixel = |i: usize| {
+        let x = ((i % width) as f32 + 0.5 - width as f32 / 2.0).abs();
+        let y = (i / width) as f32 + 0.5 - radius;
+        let inside = radius - (x - flat).max(0.0).hypot(y);
+        Color32::WHITE.gamma_multiply((inside + 0.5).clamp(0.0, 1.0))
+    };
+    let image = ColorImage::new([width, height], (0..width * height).map(pixel).collect());
+    ctx.load_texture("bar ends", image, TextureOptions::LINEAR)
+}
+
+/// Kenarları piksele oturan bir çubuk ekler; `mesh`in dokusu `bar_ends` olmalı.
+fn add_bar(mesh: &mut Mesh, rect: Rect, color: Color32, scale: f32) {
+    let width = (rect.width() * scale).round();
+    let left = (rect.center().x * scale - width / 2.0).round();
+    let bottom = (rect.bottom() * scale).round();
+    let top = bottom - (rect.height() * scale).round();
+    let end = (bar_radius(rect.width(), scale) as f32).min((bottom - top) / 2.0);
+    // Gövde dolu renk; onun için resmin ortasındaki tek nokta yetiyor.
+    let (first, middle, last) = (0.0..=1.0, 0.5..=0.5, 0.0..=1.0);
+    for (y, u, v) in [
+        (top..=top + end, first, 0.0..=0.5),
+        (top + end..=bottom - end, middle, 0.5..=0.5),
+        (bottom - end..=bottom, last, 0.5..=1.0),
+    ] {
+        if y.start() < y.end() {
+            let part = Rect::from_x_y_ranges(left..=left + width, y);
+            mesh.add_rect_with_uv(part / scale, Rect::from_x_y_ranges(u, v), color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::{Canvas, Renderer};
+
+    /// Çubuk tam yerini doldurmalı, yalnızca köşeleri yuvarlak kalmalı.
+    #[test]
+    fn bars_fill_their_place() {
+        const SIZE: usize = 160;
+        for (scale, height) in [(1.0, 2.0), (1.0, 40.0), (1.5, 33.0), (2.0, 2.0), (2.0, 5.0), (2.0, 64.0)] {
+            let bar = Rect::from_min_size(pos2(10.0, 6.0), vec2(7.0, height));
+            let ctx = Context::default();
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(SIZE as f32) / scale));
+            let info = egui::ViewportInfo { native_pixels_per_point: Some(scale), ..Default::default() };
+            let viewports = [(egui::ViewportId::ROOT, info)].into_iter().collect();
+            let input = egui::RawInput { screen_rect, viewports, ..Default::default() };
+            let mut ends = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let size = [(7.0 * scale).round() as usize, bar_radius(7.0, scale) * 2];
+                let ends = ends.get_or_insert_with(|| bar_ends(ui.ctx(), size));
+                let mut mesh = Mesh::with_texture(ends.id());
+                add_bar(&mut mesh, bar, Color32::WHITE, scale);
+                ui.painter().add(Shape::mesh(mesh));
+            });
+            let mut renderer = Renderer::default();
+            renderer.update_textures(&output.textures_delta);
+            output.textures_delta.clear();
+            let areas = renderer.damage((SIZE, SIZE), scale, output.shapes);
+            let primitives = ctx.tessellate(renderer.shapes_in(&areas), scale);
+            let mut pixels = vec![0; SIZE * SIZE];
+            let mut canvas = Canvas { pixels: &mut pixels, width: SIZE, top: 0 };
+            renderer.paint(&mut canvas, areas[0], Color32::BLACK, scale, &primitives);
+
+            let place = (bar * scale).expand(1.0);
+            let lit = |i: usize| pos2((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5);
+            assert!((0..SIZE * SIZE).all(|i| pixels[i] == 0 || place.contains(lit(i))), "{scale} {height}: taşıyor");
+            let filled = pixels.iter().map(|pixel| (pixel & 0xff) as f32 / 255.0).sum::<f32>();
+            let whole = (7.0 * scale).round() * (height * scale).round();
+            let radius = (3.5f32).min(height / 2.0) * scale;
+            assert!(filled < whole && filled > whole - 2.0 * 7.0 * scale * radius * 0.4, "{scale} {height}: {filled}/{whole}");
+        }
     }
 }

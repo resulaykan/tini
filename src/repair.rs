@@ -17,6 +17,7 @@ use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::Duration;
 
 use serde_json::Value;
+#[cfg(windows)]
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
 use crate::{resolver, solver};
@@ -25,11 +26,20 @@ const LATEST: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest
 /// Paketler yalnızca buralardan iner; yanıtta başka bir adres yazsa da oraya gidilmez.
 const HOME: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
 const NODE_HOME: &str = "https://nodejs.org/dist/";
+#[cfg(windows)]
 const PACKAGE: &str = "yt-dlp_win.zip";
+#[cfg(target_os = "macos")]
+const PACKAGE: &str = "yt-dlp_macos.zip";
 /// Node'un uzun süre desteklenen kolu; dosyada paketlerin adı ve özeti yazıyor.
+#[cfg(windows)]
 const NODE_LATEST: &str = "https://nodejs.org/dist/latest-v26.x/SHASUMS256.txt";
+#[cfg(target_os = "macos")]
+const NODE_LATEST: &str = "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt";
 /// Daha eskisinde çözücüyü kapalı kutuda çalıştıran `--permission` olmayabilir.
+#[cfg(windows)]
 const OLDEST_NODE: u32 = 24;
+#[cfg(target_os = "macos")]
+const OLDEST_NODE: u32 = 22;
 /// Bundan büyük bir şey bizim beklediğimiz paket değildir (bugünküler 24 ve 40 MB).
 const LARGEST: u64 = 150 << 20;
 
@@ -61,9 +71,19 @@ impl Tool {
     }
 
     pub fn exe(self) -> &'static str {
-        match self {
-            Self::YtDlp => "yt-dlp.exe",
-            Self::Node => "node.exe",
+        #[cfg(windows)]
+        {
+            match self {
+                Self::YtDlp => "yt-dlp.exe",
+                Self::Node => "node.exe",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                Self::YtDlp => "yt-dlp",
+                Self::Node => "node",
+            }
         }
     }
 
@@ -87,8 +107,15 @@ impl Tool {
 
     /// PATH'teki kopya; varsa.
     pub fn on_path(self) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|dir| dir.join(self.exe())).find(|exe| exe.is_file())
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&path);
+        // Dock'tan açılan programa Terminal'in PATH'i gelmiyor; bilinen yerlere de bakıyoruz.
+        #[cfg(target_os = "macos")]
+        let dirs = {
+            let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"));
+            dirs.chain(home).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+        };
+        dirs.map(|dir| dir.join(self.exe())).find(|exe| exe.is_file())
     }
 }
 
@@ -168,13 +195,20 @@ impl Release {
         Self::checked(version, url.to_owned(), digest, asset["size"].as_u64()?)
     }
 
-    /// Node'un özet dosyasından paketi: `<özet>  node-v26.15.1-win-x64.zip`. Boyu orada yazmıyor.
+    /// Node'un özet dosyasından paketi. Boyu orada yazmıyor.
     fn parse_node(sums: &str, size: impl FnOnce(&str) -> Option<u64>) -> Option<Self> {
+        #[cfg(windows)]
+        let suffix = "-win-x64.zip";
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let suffix = "-darwin-arm64.tar.gz";
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let suffix = "-darwin-x64.tar.gz";
+
         let (digest, version) = sums.lines().find_map(|line| {
             let (digest, file) = line.split_once(char::is_whitespace)?;
-            Some((digest, file.trim().strip_prefix("node-v")?.strip_suffix("-win-x64.zip")?))
+            Some((digest, file.trim().strip_prefix("node-v")?.strip_suffix(suffix)?))
         })?;
-        let url = format!("{NODE_HOME}v{version}/node-v{version}-win-x64.zip");
+        let url = format!("{NODE_HOME}v{version}/node-v{version}{suffix}");
         let size = size(&url)?;
         Self::checked(version, url, digest, size)
     }
@@ -245,8 +279,12 @@ fn version_of(tool: Tool, exe: &Path) -> Option<String> {
 
 /// Konsol penceresi parlayıp sönmesin.
 pub fn quiet(command: &mut Command) -> &mut Command {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(resolver::CREATE_NO_WINDOW)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(resolver::CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// Yarıda kalmış bir kurulumun artıklarını toplar. Açılışta, programlar kullanılmadan önce.
@@ -349,29 +387,75 @@ fn sha256(file: &Path) -> Result<String, String> {
     let file = File::open(file).map_err(|e| e.to_string())?;
     // SAFETY: dosyayı az önce biz yazdık; bu sırada başka yazan yok.
     let bytes = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
-    let mut digest = [0; 32];
-    // SAFETY: iki dilim de çağrı boyunca yaşıyor; özet 32 bayt.
-    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &bytes, &mut digest) };
-    status.ok().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let digest = {
+        let mut digest = [0; 32];
+        // SAFETY: iki dilim de çağrı boyunca yaşıyor; özet 32 bayt.
+        let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &bytes, &mut digest) };
+        status.ok().map_err(|e| e.to_string())?;
+        digest
+    };
+    #[cfg(not(windows))]
+    let digest: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&bytes).into()
+    };
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Windows'un kendi `tar` programı zip de açıyor. Klasörün içinden çalıştırıp kısa adlar
-/// veriyoruz: `tar`, yolda Windows'un dilinde olmayan bir harf görünce dosyayı bulamıyor.
 fn unpack(tool: Tool, data: &Path) -> Result<(), String> {
     let failed = |e: String| format!("Paket açılamadı: {e}");
-    let system = std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from);
-    let mut tar = Command::new(system.join(r"System32\tar.exe"));
-    tar.current_dir(data).args(["-xf", &tool.zip_name(), "-C", &tool.new_name()]);
-    if tool == Tool::Node {
-        // Pakette npm gibi binlerce dosya daha var; bize yalnızca programın kendisi gerek.
-        tar.args(["--strip-components", "1", "*/node.exe"]);
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from);
+        let mut tar = Command::new(system.join(r"System32\tar.exe"));
+        tar.current_dir(data).args(["-xf", &tool.zip_name(), "-C", &tool.new_name()]);
+        if tool == Tool::Node {
+            tar.args(["--strip-components", "1", "*/node.exe"]);
+        }
+        let output = quiet(&mut tar).output().map_err(|e| failed(e.to_string()))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(failed(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
     }
-    let output = quiet(&mut tar).output().map_err(|e| failed(e.to_string()))?;
-    if output.status.success() {
-        return Ok(());
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = if tool == Tool::YtDlp {
+            let mut c = Command::new("/usr/bin/unzip");
+            c.current_dir(data).args(["-q", "-o", &tool.zip_name(), "-d", &tool.new_name()]);
+            c
+        } else {
+            let mut c = Command::new("/usr/bin/tar");
+            c.current_dir(data).args([
+                "-xzf",
+                &tool.zip_name(),
+                "-C",
+                &tool.new_name(),
+                "--strip-components=2",
+                "*/bin/node",
+            ]);
+            c
+        };
+        let output = cmd.output().map_err(|e| failed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+        }
+        // yt-dlp_macos.zip içindeki ikili dosya "yt-dlp_macos" adıyla çıkar; "yt-dlp" olarak bağla.
+        let extracted_dir = data.join(tool.new_name());
+        let macos_bin = extracted_dir.join("yt-dlp_macos");
+        let exe_path = extracted_dir.join(tool.exe());
+        if tool == Tool::YtDlp && macos_bin.is_file() && !exe_path.exists() {
+            let _ = fs::rename(&macos_bin, &exe_path);
+        }
+        // macOS'ta çıkarılan ikili dosyanın çalıştırma izni olsun ve karantina bayrağı temizlensin.
+        use std::os::unix::fs::PermissionsExt;
+        if exe_path.is_file() {
+            let _ = fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755));
+        }
+        let _ = Command::new("/usr/bin/xattr").args(["-cr"]).arg(&extracted_dir).output();
+        Ok(())
     }
-    Err(failed(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
 }
 
 /// Yeni klasörü eskisinin yerine koyar; olmazsa eskisini geri getirir.
@@ -443,18 +527,26 @@ pub mod tests {
     #[test]
     fn finds_node_in_the_digest_file() {
         let (right, wrong) = ("cd".repeat(32), "ef".repeat(32));
+        #[cfg(windows)]
+        let suffix = "-win-x64.zip";
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let suffix = "-darwin-arm64.tar.gz";
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let suffix = "-darwin-x64.tar.gz";
+
         let sums = format!(
-            "{wrong}  node-v26.15.1-win-arm64.zip\n{wrong}  node-v26.15.1-win-x64.7z\n\
-             {right}  node-v26.15.1-win-x64.zip\n{wrong}  win-x64/node.exe\n"
+            "{wrong}  node-v26.15.1-win-x64.7z\n\
+             {right}  node-v26.15.1{suffix}\n{wrong}  win-x64/node.exe\n"
         );
+        let expected_url = format!("https://nodejs.org/dist/v26.15.1/node-v26.15.1{suffix}");
         let release = Release::parse_node(&sums, |url| {
-            assert_eq!(url, "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip");
+            assert_eq!(url, expected_url);
             Some(41_382_715)
         });
         let release = release.unwrap();
         assert_eq!((release.version.as_str(), release.digest), ("26.15.1", right));
         // Adı değiştirilmiş bir satır bizi başka bir adrese götürmemeli.
-        let sly = format!("{wrong}  node-v../../x-win-x64.zip\n");
+        let sly = format!("{wrong}  node-v../../x{suffix}\n");
         assert!(Release::parse_node(&sly, |_| Some(5)).is_none());
         assert!(Release::parse_node(&sums, |_| None).is_none(), "boyu bilinmeyen paket inmemeli");
     }

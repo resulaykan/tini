@@ -20,6 +20,8 @@ use std::thread;
 use std::time::Duration;
 
 use winit::application::ApplicationHandler;
+#[cfg(target_os = "macos")]
+use winit::dpi::LogicalPosition;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
@@ -36,6 +38,19 @@ pub const QUIET_FLAG: &str = "--yenile";
 const START: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&hl=tr\
     &passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue\
     %26app%3Ddesktop%26hl%3Dtr%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+
+#[cfg(target_os = "macos")]
+const START_INTERACTIVE: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&hl=tr\
+    &continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue\
+    %26app%3Ddesktop%26hl%3Dtr%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+
+#[cfg(target_os = "macos")]
+const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn tini_macos_add_edit_menu();
+}
 
 /// Sessiz yenileme bundan uzun sürerse vazgeçilir…
 const PATIENCE: Duration = Duration::from_secs(25);
@@ -67,7 +82,13 @@ impl Keeper {
 
     /// `old` artık geçmiyor. Birkaç saniye sürebilir; arayüz thread'inden çağırma.
     pub fn renew(&self, old: &Arc<Session>) -> Option<Arc<Session>> {
-        self.renew_with(old, || open(QUIET_FLAG).ok())
+        self.renew_with(old, || {
+            #[cfg(target_os = "macos")]
+            if old.is_from_brave() {
+                return crate::brave::renew();
+            }
+            open(QUIET_FLAG).ok()
+        })
     }
 
     fn renew_with(
@@ -102,7 +123,10 @@ fn open(flag: &str) -> Result<Session, String> {
     match status?.code() {
         Some(0) => Session::load().ok_or_else(|| "Kaydedilen oturum okunamadı".into()),
         Some(code) if code == i32::from(CANCELLED) => Err("Giriş tamamlanmadı.".into()),
+        #[cfg(windows)]
         _ => Err("Giriş penceresi çalışmadı. WebView2 kurulu mu?".into()),
+        #[cfg(not(windows))]
+        _ => Err("Giriş penceresi açılamadı.".into()),
     }
 }
 
@@ -190,23 +214,55 @@ impl Login {
             .with_active(!self.quiet);
         let window = event_loop.create_window(attributes).map_err(|e| e.to_string())?;
         let proxy = self.proxy.clone();
-        let webview = WebViewBuilder::new_with_web_context(&mut self.context)
-            .with_url(START)
+        #[cfg(target_os = "macos")]
+        let start_url = if self.quiet { START } else { START_INTERACTIVE };
+        #[cfg(not(target_os = "macos"))]
+        let start_url = START;
+
+        let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_url(start_url)
             .with_focused(!self.quiet)
             .with_on_page_load_handler(move |event, url| {
                 let finished = matches!(event, PageLoadEvent::Finished);
                 let _ = proxy.send_event(Signal::Page { url, finished });
-            })
-            .build(&window)
-            .map_err(|e| e.to_string())?;
+            });
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_user_agent(SAFARI_UA);
+        // macOS'ta `build` pencerenin içeriğini kendi görünümüyle değiştiriyor. winit orada hâlâ
+        // kendi görünümünü sandığı için, pencere odağı kaybettiği anda süreç çöküyordu.
+        #[cfg(target_os = "macos")]
+        let webview = builder.build_as_child(&window);
+        #[cfg(not(target_os = "macos"))]
+        let webview = builder.build(&window);
+        let webview = webview.map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        if !self.quiet {
+            let _ = webview.focus(); // klavye doğrudan sayfaya yazsın
+            // SAFETY: olay döngüsünün içindeyiz, yani ana thread'deyiz; menü yalnızca oradan değişir.
+            unsafe { tini_macos_add_edit_menu() };
+        }
         self.webview = Some(webview);
         self.window = Some(window);
         Ok(())
     }
 
     fn take_session(&self) -> Option<Result<(), String>> {
-        let cookies = self.webview.as_ref()?.cookies_for_url(ORIGIN).ok()?;
-        Some(Session::from_cookies(&cookies)?.save())
+        let webview = self.webview.as_ref()?;
+        let cookies = webview.cookies_for_url(ORIGIN).ok().unwrap_or_default();
+        if let Some(session) = Session::from_cookies(&cookies) {
+            return Some(session.save());
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(all) = webview.cookies() {
+            let yt: Vec<_> = all
+                .into_iter()
+                .filter(|c| c.domain().is_some_and(|d| d.ends_with("youtube.com")))
+                .collect();
+            if let Some(session) = Session::from_cookies(&yt) {
+                return Some(session.save());
+            }
+        }
+        None
     }
 }
 
@@ -249,8 +305,17 @@ impl ApplicationHandler<Signal> for Login {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if matches!(event, WindowEvent::CloseRequested) {
-            event_loop.exit();
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            // Alt görünüm pencereyle birlikte kendiliğinden büyümüyor.
+            #[cfg(target_os = "macos")]
+            WindowEvent::Resized(size) => {
+                if let Some(webview) = &self.webview {
+                    let position = LogicalPosition::new(0.0, 0.0).into();
+                    let _ = webview.set_bounds(wry::Rect { position, size: size.into() });
+                }
+            }
+            _ => {}
         }
     }
 }
