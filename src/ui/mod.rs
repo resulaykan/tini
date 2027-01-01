@@ -467,7 +467,7 @@ impl App {
                 let width = rect.width() - 24.0 - if pointed { 56.0 } else { 20.0 };
                 let title = line(ui, &list.title, fonts::bold(14.0), c.text, width);
                 ui.painter().galley(pos2(left, rect.top() + 9.0), title, c.text);
-                // "Oynatma listesi • Resul • 12 şarkı" dar menüde sığmıyor; ilk satırı yeter.
+                // "Oynatma listesi • Deneme • 12 şarkı" dar menüde sığmıyor; ilk satırı yeter.
                 let about = list.subtitle.lines().next().unwrap_or_default();
                 let about = line(ui, about, fonts::regular(12.5), c.muted, width);
                 ui.painter().galley(pos2(left, rect.top() + 29.0), about, c.muted);
