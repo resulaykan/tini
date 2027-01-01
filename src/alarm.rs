@@ -69,6 +69,7 @@ impl Alarm {
                 title: text("ad")?,
                 subtitle: text("aciklama").unwrap_or_default(),
                 thumb: text("kapak"),
+                ..Playlist::default()
             })
         };
         let song = memory::track(&value["sarki"]).map(Wake::Song);

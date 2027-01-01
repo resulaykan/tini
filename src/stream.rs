@@ -94,7 +94,7 @@ impl Download {
         let download = Arc::new(Self { loudness: info.loudness, ..Self::empty()? });
         download.lock().limit = Some(HEAD);
         let worker = download.clone();
-        thread::spawn(move || worker.run(&agent, &info));
+        thread::spawn(move || worker.run(&agent, info, StreamInfo::spare));
         Ok(download)
     }
 
@@ -149,7 +149,15 @@ impl Download {
         self.state.lock().unwrap()
     }
 
-    fn run(&self, agent: &ureq::Agent, info: &StreamInfo) {
+    /// `spare`: adres yarıda reddedilirse aynı dosyanın başka adresi. Dinleyen o sırada inmiş
+    /// olan başını dinliyor; yenisi o bitmeden gelirse hiçbir şey fark etmez. Hiç inmediyse
+    /// sıradaki yolu `App` seçiyor: hazırlanan her şarkı için yt-dlp açılmasın.
+    fn run(
+        &self,
+        agent: &ureq::Agent,
+        mut info: StreamInfo,
+        spare: impl Fn(&StreamInfo) -> Option<StreamInfo>,
+    ) {
         let mut failures = 0;
         loop {
             let mut state = self.lock();
@@ -163,7 +171,7 @@ impl Download {
             let end = state.limit.unwrap_or(start + CHUNK);
             drop(state);
 
-            let result = self.fetch(agent, info, start..end);
+            let result = self.fetch(agent, &info, start..end);
             // Yarıda kopsa bile inen kısım duruyor; kaldığımız yerden devam ederiz.
             if self.lock().len > start {
                 failures = 0;
@@ -178,6 +186,10 @@ impl Download {
             }
             failures += 1;
             if failures > if refused { 1 } else { MAX_RETRIES } {
+                if refused && start > 0 && let Some(other) = spare(&info) {
+                    (info, failures) = (other, 0);
+                    continue;
+                }
                 let empty = || Failure::Other("sunucu boş yanıt verdi".into());
                 let reason = result.err().unwrap_or_else(empty);
                 let mut state = self.lock();
@@ -204,7 +216,9 @@ impl Download {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_total)
             .ok_or_else(|| "sunucu parçalı indirmeyi desteklemiyor".to_owned())?;
-        self.lock().total.get_or_insert(total);
+        if *self.lock().total.get_or_insert(total) != total {
+            return Err(Failure::Other("sunucu başka bir dosya verdi".into()));
+        }
 
         let mut body = response.into_body().into_reader();
         let mut buf = [0u8; 32 * 1024];
@@ -422,6 +436,69 @@ mod tests {
         let mut two = [0; 2];
         reader.read_exact(&mut two).unwrap();
         assert_eq!(&two, b"bc");
+    }
+
+    /// Şarkının `gives` baytına kadarını verip gerisini reddeden sunucu.
+    fn server(song: Vec<u8>, gives: usize) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", door.local_addr().unwrap());
+        thread::spawn(move || {
+            for guest in door.incoming() {
+                let mut guest = guest.unwrap();
+                let lines = BufReader::new(guest.try_clone().unwrap()).lines().map_while(Result::ok);
+                let lines = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                let range = lines.iter().find_map(|line| line.split_once("bytes=")).unwrap().1;
+                let (from, to) = range.split_once('-').unwrap();
+                let from = from.parse::<usize>().unwrap();
+                let to = (to.parse::<usize>().unwrap() + 1).min(song.len());
+                let head = if from >= gives {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                } else {
+                    let (length, total, last) = (to - from, song.len(), to - 1);
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{last}/{total}\r\n\
+                         Content-Length: {length}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                guest.write_all(head.as_bytes()).unwrap();
+                if from < gives {
+                    guest.write_all(&song[from..to]).unwrap();
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_refused_song_goes_on_from_the_spare() {
+        let song = (0..HEAD as usize * 4).map(|i| (i / 7) as u8).collect::<Vec<_>>();
+        let stingy = StreamInfo::local(&server(song.clone(), HEAD as usize));
+        let whole = StreamInfo::local(&server(song.clone(), usize::MAX));
+        let agent = crate::http_agent();
+        let read = |spare: Option<StreamInfo>| {
+            let download = Arc::new(Download::empty().unwrap());
+            let (worker, agent, stingy) = (download.clone(), agent.clone(), stingy.clone());
+            download.lock().limit = Some(HEAD);
+            thread::spawn(move || worker.run(&agent, stingy, |_| spare.clone()));
+            while !download.has_head() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            download.resume();
+            let mut all = Vec::new();
+            let outcome = download.reader().read_to_end(&mut all);
+            (outcome.is_ok(), all, download.refused())
+        };
+        let (whole_read, all, refused) = read(Some(whole));
+        assert!(whole_read && all == song && !refused, "yedekten sürmeliydi");
+        let (whole_read, all, refused) = read(None);
+        assert!(!whole_read && refused, "yedeksiz hata vermeli");
+        assert!(song.starts_with(&all));
+
+        let closed = StreamInfo::local(&server(song, 0));
+        let download = Download::empty().unwrap();
+        download.run(&agent, closed, |_| panic!("başı bile gelmediyse yedek aranmaz"));
+        assert!(download.refused());
     }
 
     #[test]

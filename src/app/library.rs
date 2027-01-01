@@ -63,7 +63,8 @@ impl App {
     }
 
     /// İsteği arkada gönderir; olmazsa `undo` uygulanır.
-    fn send(&self, undo: Undo, job: impl FnOnce(&Client) -> Result<(), ApiError> + Send + 'static) {
+    fn send(&mut self, undo: Undo, job: impl FnOnce(&Client) -> Result<(), ApiError> + Send + 'static) {
+        self.kept.clear();
         let (client, outbox) = (self.client.clone(), self.outbox.clone());
         std::thread::spawn(move || {
             if let Err(e) = job(&client) {
@@ -120,13 +121,8 @@ impl App {
         };
         self.queue.iter_mut().for_each(&mut change);
         self.listening.iter_mut().for_each(|listening| change(&mut listening.track));
-        for page in &mut self.pages {
-            match &mut page.body {
-                Body::Feed { feed, .. } | Body::Search { feed, .. } => feed.each_track(&mut change),
-                Body::List { tracks, .. } => tracks.iter_mut().for_each(&mut change),
-                Body::Stats(_) => {}
-            }
-        }
+        self.pages.iter_mut().for_each(|page| page.body.each_track(&mut change));
+        self.kept.each_track(&mut change);
         if let Lazy::Ready(feed) = &mut self.related {
             feed.each_track(&mut change);
         }
@@ -245,6 +241,7 @@ impl App {
 
     /// Bir liste arkada değişti; şu an açıksa yeniden yükle.
     pub(super) fn list_changed(&mut self, id: &str) {
+        self.kept.clear();
         if matches!(&self.page().body, Body::List { list, .. } if list.id == id) {
             self.reload();
         }
@@ -312,8 +309,10 @@ impl App {
                 match self.playlists.iter_mut().find(|list| list.id == id) {
                     Some(list) => list.title.clone_from(&fields.title),
                     None => {
+                        self.kept.clear();
                         let subtitle = "Yeni oynatma listesi".to_owned();
-                        let list = Playlist { id, title: fields.title.clone(), subtitle, thumb: None };
+                        let title = fields.title.clone();
+                        let list = Playlist { id, title, subtitle, ..Playlist::default() };
                         self.playlists.insert(1.min(self.playlists.len()), list.clone());
                         return self.say(&format!("“{}” oluşturuldu", list.title));
                     }
@@ -351,6 +350,7 @@ impl App {
             let error = self.explain(e);
             return self.say(&error);
         }
+        self.kept.clear();
         self.playlists.retain(|other| other.id != list.id);
         self.pages.retain(|page| !matches!(&page.body, Body::List { list: open, .. } if open.id == list.id));
         self.say(&format!("“{}” silindi", list.title));

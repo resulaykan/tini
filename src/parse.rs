@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use crate::api::{
-    Choice, Details, Extras, Fields, Kind, Origin, Playlist, PlaylistPage, Privacy, Rating, Station,
+    Choice, Details, Extras, Fields, Kind, Name, Origin, Playlist, PlaylistPage, Privacy, Rating, Station,
     Suggestion, Track,
 };
 use crate::feed::{Card, Feed, Items, Shelf, Target, Top, artist_link, parse_top, row_card};
@@ -89,12 +89,11 @@ pub fn parse_page(page: &Value) -> PlaylistPage {
     // Albümde kapak ve sanatçı her satırda tekrarlanmaz, yalnızca başlıkta durur.
     if let Some(header) = first(page, "musicResponsiveHeaderRenderer") {
         let runs = header.pointer("/straplineTextOne/runs");
-        let (artist, thumb) = (joined(runs), thumbnail(header.get("thumbnail")));
-        let artist_id = runs.and_then(Value::as_array).and_then(|r| r.iter().find_map(artist_link));
+        let thumb = thumbnail(header.get("thumbnail"));
+        let runs = runs.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         for track in &mut tracks {
             if track.artist.is_empty() {
-                track.artist.clone_from(&artist);
-                track.artist_id.clone_from(&artist_id);
+                read_artist(runs, track);
             }
             if track.thumb.is_none() {
                 track.thumb.clone_from(&thumb);
@@ -105,13 +104,16 @@ pub fn parse_page(page: &Value) -> PlaylistPage {
 }
 
 fn parse_list_header(header: &Value) -> Playlist {
-    let part = |name: &str| joined(header.pointer(&format!("/{name}/runs")));
-    let lines = [part("straplineTextOne"), part("subtitle"), part("secondSubtitle")];
-    let lines = lines.into_iter().filter(|line| !line.is_empty());
+    const LINES: [&str; 3] = ["straplineTextOne", "subtitle", "secondSubtitle"];
+    let runs = |name: &str| header.pointer(&format!("/{name}/runs"));
+    let part = |name: &str| joined(runs(name));
+    let lines = LINES.into_iter().map(part).filter(|line| !line.is_empty());
+    let linked = LINES.into_iter().filter_map(|name| runs(name)?.as_array());
     Playlist {
         id: String::new(),
         title: part("title"),
         subtitle: lines.collect::<Vec<_>>().join("\n"),
+        names: linked.flat_map(|runs| names(runs)).collect(),
         thumb: thumbnail(header.get("thumbnail")),
     }
 }
@@ -252,6 +254,7 @@ pub fn parse_choices(page: &Value) -> Vec<Choice> {
                 id: format!("VL{}", option["playlistId"].as_str()?),
                 title: joined(option.pointer("/title/runs")),
                 subtitle: about,
+                names: Vec::new(),
                 thumb: thumbnail(option.get("thumbnailRenderer")),
             },
             contains: option["containsSelectedVideos"] == "ALL",
@@ -324,6 +327,7 @@ pub fn parse_mixed(page: &Value) -> Feed {
         let (_, title) = Kind::ALL.into_iter().find(|(other, _)| *other == kind)?;
         (items.len() > 0).then(|| Shelf {
             title: title.into(),
+            link: None,
             strapline: String::new(),
             sideways: matches!(items, Items::Cards(_)),
             items,
@@ -385,10 +389,24 @@ fn read_details(runs: &[Value], track: &mut Track) {
             track.album = Some(joined);
             track.album_id = browse_id(album);
         } else if i == 0 {
-            track.artist = joined;
-            track.artist_id = part.iter().find_map(artist_link);
+            read_artist(part, track);
         }
     }
+}
+
+/// "Volta Show ve Ximista"
+pub fn read_artist(runs: &[Value], track: &mut Track) {
+    track.artist = runs.iter().map(text).collect();
+    track.artist_id = runs.iter().find_map(artist_link);
+    // Tek sanatçıda yazının tamamı onun adı, ayrıca saklamaya gerek yok.
+    let single = runs.len() == 1 && track.artist_id.is_some();
+    track.artists = if single { Vec::new() } else { names(runs) };
+}
+
+/// Yazının bir sayfaya giden parçaları.
+pub fn names(runs: &[Value]) -> Vec<Name> {
+    let name = |run: &Value| Some(Name { text: text(run).to_owned(), id: browse_id(run)? });
+    runs.iter().filter_map(name).filter(|name| !name.text.trim().is_empty()).collect()
 }
 
 pub fn split_dots(runs: &[Value]) -> impl Iterator<Item = &[Value]> {

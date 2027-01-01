@@ -1,9 +1,11 @@
 //! Sayfaların ortak parçaları: kapak, satır, kart, düğme, menü…
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use egui::emath::GuiRounding;
+use egui::text::CCursor;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Popup, Pos2, Rect, Response,
     RichText, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui,
@@ -11,7 +13,7 @@ use egui::{
 };
 
 use crate::alarm::Wake;
-use crate::api::{Addition, Origin, Playlist, Rating, Track, bare};
+use crate::api::{Addition, Name, Origin, Playlist, Rating, Track, bare};
 use crate::app::{Action, Lazy, Phase, address};
 use crate::covers::{self, Covers};
 use crate::feed::{Card, Link, Target};
@@ -71,7 +73,9 @@ impl Kit<'_> {
         let pixels = (rect.width() * scale).round() as u32;
         let cover = thumb.and_then(|url| self.covers.get(url, pixels, circle));
         let id = Id::NULL.with((thumb, pixels));
-        let shown = ui.ctx().animate_bool_with_time(id, cover.is_some(), 0.16);
+        // Diskten hemen geldiyse belirmesini izletme; sayfa olduğu gibi açılsın.
+        let time = if cover.is_some_and(|cover| cover.quick) { 0.0 } else { 0.16 };
+        let shown = ui.ctx().animate_bool_with_time(id, cover.is_some(), time);
         if shown < 1.0 {
             ui.painter().rect_filled(rect, corner(rect, circle), colors().over(18));
             if thumb.is_none() {
@@ -95,6 +99,76 @@ pub fn region<R>(ui: &mut Ui, name: impl egui::AsIdSalt, rect: Rect, add: impl F
     let mut inside = ui.new_child(UiBuilder::new().id_salt(name).max_rect(rect));
     inside.shrink_clip_rect(rect);
     add(&mut inside)
+}
+
+/// Yazının basılabilen bölümü ve basılınca yapılacak iş.
+pub type Spot = (Range<usize>, Action);
+
+/// Tek satırlık yazıyı çizer. Fare içindeki basılabilen bir adın üstündeyse onu aydınlatır,
+/// basılınca işini ekler ve `true` döner; zemin o tıklamayı kendine saymasın.
+///
+/// Adlar ayrı birer düğme değil, tıklamalar zeminden (`ground`) okunuyor. Yoksa sağ tık
+/// menüsü ve sürükleme tam adın üstünde çalışmazdı.
+pub fn linked_line(
+    ui: &Ui,
+    actions: &mut Vec<Action>,
+    ground: &Response,
+    at: Pos2,
+    text: Arc<Galley>,
+    color: Color32,
+    spots: impl FnOnce() -> Vec<Spot>,
+) -> bool {
+    let whole = Rect::from_min_size(at, text.size());
+    ui.painter().galley(at, text.clone(), color);
+    let Some(pointer) = ground.hover_pos().filter(|pointer| whole.contains(*pointer)) else {
+        return false;
+    };
+    let edge = |byte: usize| {
+        let cursor = CCursor::new(text.text()[..byte].chars().count());
+        at.x + text.pos_from_cursor(cursor).left()
+    };
+    let place = |(range, action): Spot| {
+        let part = Rect::from_x_y_ranges(edge(range.start)..=edge(range.end), whole.y_range());
+        part.contains(pointer).then_some((part, action))
+    };
+    let Some((part, action)) = spots().into_iter().find_map(place) else { return false };
+    let bright = colors().text;
+    let painter = ui.painter().with_clip_rect(part.intersect(ui.clip_rect()));
+    painter.galley_with_override_text_color(at, text, bright);
+    let below = Rect::from_x_y_ranges(part.x_range(), whole.bottom() - 2.0..=whole.bottom() - 1.0);
+    ui.painter().rect_filled(below.round_to_pixels(ui.pixels_per_point()), CornerRadius::ZERO, bright);
+    ui.set_cursor_icon(CursorIcon::PointingHand);
+    if ground.clicked() {
+        actions.push(action);
+    }
+    true
+}
+
+/// Başlıklardaki gibi arkasında tıklanacak bir zemin olmayan yazı. `order`: kaçıncı satır.
+pub fn named_line(
+    ui: &Ui,
+    actions: &mut Vec<Action>,
+    order: usize,
+    at: Pos2,
+    text: Arc<Galley>,
+    names: &[Name],
+) {
+    let rect = Rect::from_min_size(at, text.size());
+    let ground = ui.interact(rect, ui.scope_id().with(("names", order)), Sense::click());
+    let said = text.clone();
+    linked_line(ui, actions, &ground, at, text, colors().muted, || name_spots(said.text(), names));
+}
+
+/// Adların yazıdaki yerleri; basılınca sayfaları açılır.
+pub fn name_spots(text: &str, names: &[Name]) -> Vec<Spot> {
+    let mut from = 0;
+    let find = |name: &Name| {
+        let start = from + text[from..].find(&name.text)?;
+        from = start + name.text.len();
+        let target = Target::of_page(Link::new(&name.id), &name.text);
+        Some((start..from, Action::Open(target)))
+    };
+    names.iter().filter_map(find).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -214,7 +288,7 @@ pub fn first_press(ui: &Ui, id: Id) -> bool {
 }
 
 /// Bir şarkı satırı; menüsünü kendi yönetir. Soldaki oynat düğmesine basıldıysa ya da satır
-/// çift tıklandıysa `true`. Tek tık bir şey yapmaz.
+/// çift tıklandıysa `true`. Tek tık yalnızca sanatçının ve albümün adında iş görür.
 pub fn track_row(ui: &Ui, kit: &mut Kit<'_>, rect: Rect, track: &Track, options: Row) -> bool {
     let c = colors();
     let id = ui.scope_id().with(("row", options.order, &track.id));
@@ -276,17 +350,23 @@ pub fn track_row(ui: &Ui, kit: &mut Kit<'_>, rect: Rect, track: &Track, options:
         _ => 12.0,
     };
     let mut width = rect.right() - left - taken;
+    let mut on_name = false;
     // Geniş satırda albüm kendi sütununa geçer.
     if let Some(album) = track.album.as_ref().filter(|_| rect.width() > 620.0) {
         let at = rect.left() + rect.width() * 0.62;
         let text = line(ui, album, fonts::regular(13.5), c.muted, rect.right() - 90.0 - at);
-        ui.painter().galley(pos2(at, rect.center().y - text.size().y / 2.0), text, c.muted);
+        let place = pos2(at, rect.center().y - text.size().y / 2.0);
+        let spot = || album_of(track).map(|target| (0..album.len(), Action::Open(target)));
+        let spots = || spot().into_iter().collect();
+        on_name |= linked_line(ui, kit.actions, &row, place, text, c.muted, spots);
         width = at - left - 16.0;
     }
     let title = line(ui, &track.title, fonts::bold(14.5), c.text, width);
     ui.painter().galley(pos2(left, rect.center().y - 19.0), title, c.text);
     let artist = line(ui, &track.artist, fonts::regular(13.5), c.muted, width);
-    ui.painter().galley(pos2(left, rect.center().y + 1.0), artist, c.muted);
+    let place = pos2(left, rect.center().y + 1.0);
+    let spots = || name_spots(&track.artist, &track.credits());
+    on_name |= linked_line(ui, kit.actions, &row, place, artist, c.muted, spots);
 
     let menu_open = Popup::menu(&more).is_open();
     if pointed || menu_open {
@@ -309,7 +389,7 @@ pub fn track_row(ui: &Ui, kit: &mut Kit<'_>, rect: Rect, track: &Track, options:
     Popup::menu(&more).show(|ui| track_menu(ui, track, options, kit.actions));
     Popup::context_menu(&row).show(|ui| track_menu(ui, track, options, kit.actions));
     Popup::context_menu(&play).show(|ui| track_menu(ui, track, options, kit.actions));
-    play_pressed(ui, &play) || row.double_clicked()
+    play_pressed(ui, &play) || (row.double_clicked() && !on_name)
 }
 
 /// Şarkının ⋮ ve sağ tık menüsü.
@@ -424,11 +504,11 @@ pub fn list_radio(list: &Playlist, playlist: Option<&str>) -> Option<String> {
 }
 
 pub fn album_of(track: &Track) -> Option<Target> {
-    Some(Target::List(crate::api::Playlist {
+    Some(Target::List(Playlist {
         id: track.album_id.clone()?,
         title: track.album.clone().unwrap_or_default(),
-        subtitle: String::new(),
         thumb: track.thumb.clone(),
+        ..Playlist::default()
     }))
 }
 
@@ -494,21 +574,28 @@ pub fn card(ui: &Ui, kit: &mut Kit<'_>, card: &Card, rect: Rect, order: usize) {
         play = play_pressed(ui, &button);
     }
 
-    let place = |text: Arc<Galley>, y: f32, color: Color32| {
+    let place = |text: &Galley, y: f32| {
         let left = if round { cover.center().x - text.size().x / 2.0 } else { rect.left() };
-        ui.painter().galley(pos2(left, cover.bottom() + y), text, color);
+        pos2(left, cover.bottom() + y)
     };
     let title = line(ui, &card.title, fonts::bold(15.0), c.text, rect.width());
-    place(title, 10.0, c.text);
+    let spots = || match &card.target {
+        Target::Song(_) => Vec::new(),
+        target => vec![(0..card.title.len(), Action::Open(target.clone()))],
+    };
+    let at = place(&title, 10.0);
+    let mut on_name = linked_line(ui, kit.actions, &response, at, title, c.text, spots);
     let subtitle = line(ui, &card.subtitle, fonts::regular(13.5), c.muted, rect.width());
-    place(subtitle, 31.0, c.muted);
+    let spots = || name_spots(&card.subtitle, &card.names);
+    let at = place(&subtitle, 31.0);
+    on_name |= linked_line(ui, kit.actions, &response, at, subtitle, c.muted, spots);
 
     match &card.target {
         Target::Song(track) => {
             if pointed {
                 kit.hovered = Some(track.id.clone());
             }
-            if play || response.double_clicked() {
+            if play || (response.double_clicked() && !on_name) {
                 kit.actions.push(Action::Play(track.clone()));
             }
             Popup::context_menu(&response).show(|ui| track_menu(ui, track, Row::default(), kit.actions));
@@ -516,7 +603,11 @@ pub fn card(ui: &Ui, kit: &mut Kit<'_>, card: &Card, rect: Rect, order: usize) {
         Target::List(list) if play => {
             kit.actions.push(Action::PlayList { list: list.clone(), shuffle: false });
         }
-        target if response.clicked() => kit.actions.push(Action::Open(target.clone())),
+        target if response.clicked() => {
+            if !on_name {
+                kit.actions.push(Action::Open(target.clone()));
+            }
+        }
         Target::List(list) => {
             Popup::context_menu(&response).show(|ui| list_menu(ui, list, None, kit.actions));
         }

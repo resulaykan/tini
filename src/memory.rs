@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::api::Track;
+use crate::api::{Name, Track};
 
 const QUEUE: &str = "sira.json";
 const PLACE: &str = "kalinan_yer.json";
@@ -98,7 +98,9 @@ pub fn write(folder: &Path, name: &str, text: &str) -> std::io::Result<()> {
 fn hash(queue: &[Track]) -> u64 {
     let mut hasher = DefaultHasher::new();
     // Süre gibi eksikler sonradan tamamlanıyor; onlar da kaydedilsin.
-    queue.iter().for_each(|track| (&track.id, track.seconds, &track.album).hash(&mut hasher));
+    for track in queue {
+        (&track.id, track.seconds, &track.album, &track.artist_id).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -138,7 +140,7 @@ fn place_json(place: &Place) -> Value {
 }
 
 pub fn track_json(track: &Track) -> Value {
-    json!({
+    let mut value = json!({
         "id": track.id,
         "ad": track.title,
         "sanatci": track.artist,
@@ -147,17 +149,26 @@ pub fn track_json(track: &Track) -> Value {
         "album_id": track.album_id,
         "sure": track.seconds,
         "kapak": track.thumb,
-    })
+    });
+    if !track.artists.is_empty() {
+        let names = track.artists.iter().map(|name| json!([name.text, name.id]));
+        value["sanatcilar"] = names.collect();
+    }
+    value
 }
 
 /// Beğeni ve kitaplık bilgisi bayatlayabileceği için saklanmıyor; şarkı çalınca geliyor.
 pub fn track(value: &Value) -> Option<Track> {
     let text = |name: &str| value[name].as_str().map(str::to_owned);
+    let name = |value: &Value| {
+        Some(Name { text: value[0].as_str()?.to_owned(), id: value[1].as_str()?.to_owned() })
+    };
     Some(Track {
         id: text("id").filter(|id| !id.is_empty())?,
         title: text("ad")?,
         artist: text("sanatci").unwrap_or_default(),
         artist_id: text("sanatci_id"),
+        artists: value["sanatcilar"].as_array().into_iter().flatten().filter_map(name).collect(),
         album: text("album"),
         album_id: text("album_id"),
         seconds: value["sure"].as_u64().map(|seconds| seconds as u32),
@@ -188,8 +199,12 @@ mod tests {
 
         let mut queue = (0..5).map(song).collect::<Vec<_>>();
         queue[2] = Track {
-            artist: "Tarkan".into(),
+            artist: "Tarkan ve Volta".into(),
             artist_id: Some("UC1".into()),
+            artists: vec![
+                Name { text: "Tarkan".into(), id: "UC1".into() },
+                Name { text: "Volta".into(), id: "UC2".into() },
+            ],
             album: Some("Karma".into()),
             album_id: Some("MPRE1".into()),
             thumb: Some("https://x/y".into()),

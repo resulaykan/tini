@@ -629,7 +629,7 @@ fn resim_hesap() {
         id: id.into(),
         title: title.into(),
         subtitle: "Oynatma listesi • Deneme".into(),
-        thumb: None,
+        ..Playlist::default()
     };
     let ours = list("VLPLexq5cxhVyKITAzYcI7dRChk6K2P0NfMw", "Uzun yol");
     let pretend = |app: &mut App| {
@@ -841,8 +841,8 @@ fn resim_tiklama() {
     trial_folder();
     let mut stage = Stage::new("tiklama", DESKTOP, |s| (s.theme, s.autoplay) = (Theme::Dark, false));
     let tracks = songs(&mut stage, "daft punk");
-    // Arama sayfası, bir listenin sayfası, sıra: üçünde de ikinci satır.
-    for (place, body, play) in [("arama", 600.0, 300.0), ("sira", 1000.0, 764.0)] {
+    // Aramada ve sırada ikinci satır; sanatçının adına değil, boş yerine.
+    for (place, body, play) in [("arama", 780.0, 300.0), ("sira", 1150.0, 764.0)] {
         if place == "sira" {
             go(&mut stage, Action::PlayAll(tracks.clone(), 0));
             stage.wait("ses", |app| app.phase == Phase::Playing);
@@ -900,7 +900,8 @@ fn kutu_tiklama() {
     let mut stage = Stage::new("kutu", DESKTOP, |_| ());
     let track = Track { id: "abcdefghijk".into(), title: "Şarkı".into(), ..Track::default() };
     let title = track.title.clone();
-    let card = Card { title, subtitle: String::new(), thumb: None, target: Target::Song(track) };
+    let (subtitle, names) = (String::new(), Vec::new());
+    let card = Card { title, subtitle, names, thumb: None, target: Target::Song(track) };
     let top = Top { card: card.clone(), tracks: Vec::new(), shuffle: None };
     let mut time = 0.0;
     let mut clicks = |stage: &mut Stage, at: Pos2, count: usize, draw: &dyn Fn(&mut egui::Ui, &mut super::widgets::Kit<'_>)| {
@@ -940,6 +941,184 @@ fn kutu_tiklama() {
     assert_eq!(found, [0, 1, 1], "en iyi sonuç");
     let found = [1, 2, 3].map(|count| clicks(&mut stage, pos2(220.0, 145.0), count, &best));
     assert_eq!(found, [1, 1, 1], "en iyi sonucun oynat düğmesi");
+}
+
+/// Yazılardaki adlar: sanatçı ve albüm sayfasını açar, çubuktaki şarkı adı oynatıcıyı büyütür;
+/// satırın öteki yerlerinde tek tık boş kalır.
+#[test]
+#[ignore = "TINI_DATA ister"]
+fn ad_tiklama() {
+    use super::widgets::{Kit, Row, card, track_row};
+    use crate::api::Name;
+    use crate::feed::Card;
+    trial_folder();
+    let mut stage = Stage::new("ad", DESKTOP, |s| s.theme = Theme::Dark);
+    let name = |text: &str, id: &str| Name { text: text.into(), id: id.into() };
+    let track = Track {
+        id: "abcdefghijk".into(),
+        title: "Karaca".into(),
+        artist: "Ahiyan ve Işık".into(),
+        artist_id: Some("UC1".into()),
+        artists: vec![name("Ahiyan", "UC1"), name("Işık", "UC2")],
+        album: Some("Old Tape".into()),
+        album_id: Some("MPREb_1".into()),
+        ..Track::default()
+    };
+    let time = std::cell::Cell::new(0.0);
+    // Bir noktaya tıklar, istenenleri kısaca yazar.
+    let click = |stage: &mut Stage, at: Pos2, count: usize, draw: &dyn Fn(&mut egui::Ui, &mut Kit<'_>)| {
+        time.set(time.get() + 5.0);
+        let mut events = vec![vec![], vec![Event::PointerMoved(at)], vec![]];
+        for _ in 0..count {
+            for pressed in [true, false] {
+                let (button, modifiers) = (PointerButton::Primary, Default::default());
+                events.push(vec![Event::PointerButton { pos: at, button, pressed, modifiers }]);
+            }
+        }
+        let mut said = Vec::new();
+        for events in events {
+            time.set(time.get() + 0.03);
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, DESKTOP));
+            let input = RawInput { screen_rect, time: Some(time.get()), events, ..RawInput::default() };
+            let mut actions = Vec::new();
+            let app = &mut stage.app;
+            stage.ctx.run_ui(input, |ui| draw(ui, &mut kit!(app, &mut actions))).textures_delta.clear();
+            said.extend(actions.iter().filter_map(|action| match action {
+                Action::Open(Target::Page(link)) => Some(link.id.clone()),
+                Action::Open(Target::List(list)) => Some(list.id.clone()),
+                Action::Play(_) => Some("çal".into()),
+                _ => None,
+            }));
+        }
+        said.join(" ")
+    };
+    // Soldan sağa tıklaya tıklaya gidip karşılaşılanları sırayla toplar.
+    let sweep = |stage: &mut Stage, y: f32, until: f32, draw: &dyn Fn(&mut egui::Ui, &mut Kit<'_>)| {
+        let mut found = Vec::<String>::new();
+        for x in (0..until as usize).step_by(5) {
+            let said = click(stage, pos2(x as f32 + 0.5, y), 1, draw);
+            if found.last() != Some(&said) {
+                found.push(said);
+            }
+        }
+        found.iter().map(|said| if said.is_empty() { "-" } else { said }).collect::<Vec<_>>().join(" ")
+    };
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 56.0));
+    let row = |ui: &mut egui::Ui, kit: &mut Kit<'_>| {
+        if track_row(ui, kit, rect, &track, Row::default()) {
+            kit.actions.push(Action::Play(track.clone()));
+        }
+    };
+    assert_eq!(sweep(&mut stage, 38.0, 500.0, &row), "çal - UC1 - UC2 -", "sanatçılar");
+    assert_eq!(sweep(&mut stage, 18.0, 500.0, &row), "çal -", "şarkının adı");
+    assert_eq!(sweep(&mut stage, 28.0, 800.0, &row), "çal - MPREb_1 -", "albüm");
+    let (text, blank) = (pos2(70.0, 38.0), pos2(400.0, 28.0));
+    assert_eq!(click(&mut stage, blank, 2, &row), "çal");
+    assert_eq!(click(&mut stage, text, 2, &row), "UC1 UC1", "ada çift tık çalmamalı");
+
+    let list = Playlist { id: "MPREb_1".into(), ..Playlist::default() };
+    let (title, subtitle) = ("Old Tape".to_owned(), "Albüm • Ahiyan".to_owned());
+    let names = vec![name("Ahiyan", "UC1")];
+    let album = Card { title, subtitle, names, thumb: None, target: Target::List(list) };
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 258.0));
+    let draw = |ui: &mut egui::Ui, kit: &mut Kit<'_>| card(ui, kit, &album, rect, 0);
+    assert_eq!(sweep(&mut stage, 220.0, 220.0, &draw), "MPREb_1 -", "kutunun adı bir kez açmalı");
+    assert_eq!(sweep(&mut stage, 240.0, 220.0, &draw), "MPREb_1 UC1 MPREb_1 -", "kutunun altı");
+}
+
+/// Gerçek sayfalarda adlar: çubuk, satır, kutu, albüm başlığı.
+#[test]
+#[ignore = "internet, ses aygıtı ve TINI_DATA ister"]
+fn resim_adlar() {
+    trial_folder();
+    let mut stage = Stage::new("adlar", DESKTOP, |s| (s.theme, s.autoplay) = (Theme::Dark, false));
+    let tracks = songs(&mut stage, "ahiyan karaca");
+    let track = tracks.iter().find(|track| track.album_id.is_some()).unwrap().clone();
+    println!("{:?} / {:?} {:?} / {:?}", track.title, track.artist, track.artists, track.album);
+    go(&mut stage, Action::Play(track.clone()));
+    stage.wait("ses", |app| app.phase == Phase::Playing);
+    let (title, artist) = (pos2(90.0, 752.0), pos2(90.0, 772.0));
+    stage.point(title);
+    stage.shot("cubuk-ad");
+    stage.point(artist);
+    stage.shot("cubuk-sanatci");
+    stage.point(pos2(44.0, 760.0));
+    stage.shot("cubuk-kapak");
+    stage.clicks(title, 2);
+    assert!(stage.app.player_page, "çift tık bir kez açmalı");
+    stage.clicks(artist, 1);
+    assert!(!stage.app.player_page);
+    let id = track.artist_id.clone().unwrap();
+    assert!(matches!(&stage.app.page().body, Body::Feed { link, .. } if link.id == id));
+    stage.point(pos2(640.0, 400.0));
+    stage.shot("sanatci");
+    go(&mut stage, Action::Open(super::widgets::album_of(&track).unwrap()));
+    stage.settle();
+    let Body::List { list, .. } = &stage.app.page().body else { panic!() };
+    println!("{:?} {:?}", list.subtitle, list.names);
+    assert!(list.names.iter().any(|name| name.id == id), "albümün sanatçısı");
+    stage.shot("album");
+    go(&mut stage, Action::Go(Section::Explore));
+    stage.settle();
+    stage.point(pos2(390.0, 384.0));
+    stage.shot("kutu");
+    drop(stage);
+
+    // Dar pencerede başlık tek satır; sanatçı orada da tıklanmalı.
+    let mut stage = Stage::new("adlar-dar", vec2(900.0, 560.0), |s| s.theme = Theme::Light);
+    go(&mut stage, Action::Open(super::widgets::album_of(&track).unwrap()));
+    stage.settle();
+    stage.point(pos2(440.0, 128.0));
+    stage.shot("album");
+    stage.clicks(pos2(440.0, 128.0), 1);
+    assert!(matches!(&stage.app.page().body, Body::Feed { link, .. } if link.id == id));
+}
+
+/// Sayfa değiştirince kapaklar ne kadar sonra yerinde? İlk geliş, geri dönüş, yeniden açılış.
+#[test]
+#[ignore = "internet ve TINI_DATA ister"]
+fn kapak_hizi() {
+    use crate::feed::Link;
+    let folder = trial_folder();
+    let visit = |stage: &mut Stage, name: &str, action: Action| {
+        let start = Instant::now();
+        go(stage, action);
+        while stage.app.page().loading {
+            assert!(start.elapsed() < Duration::from_secs(25), "{name} gelmedi");
+            stage.frame();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let page = start.elapsed();
+        stage.frame();
+        let first = stage.app.covers.missing();
+        let (first, stored) = (first.len(), first.iter().filter(|(_, stored)| *stored).count());
+        while !stage.app.covers.missing().is_empty() && start.elapsed() < Duration::from_secs(12) {
+            stage.frame();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let covers = start.elapsed() - page;
+        println!("{name:<22} sayfa {:>5} ms, sonra kapaklar {:>5} ms ({first} eksikti, {stored} diskte)", page.as_millis(), covers.as_millis());
+    };
+    let artist = |id: &str| Action::Open(Target::Page(Link::new(id)));
+    let mut stage = Stage::new("kapak", vec2(1600.0, 900.0), |_| ());
+    let mut find = |query: &str| songs(&mut stage, query)[0].artist_id.clone().unwrap();
+    let (daft, tarkan) = (find("daft punk"), find("tarkan"));
+    drop(stage);
+    let _ = std::fs::remove_dir_all(folder.join("kapaklar"));
+    for turn in ["ilk açılış", "yeni açılış"] {
+        println!("-- {turn}");
+        let mut stage = Stage::new("kapak", vec2(1600.0, 900.0), |_| ());
+        stage.wait("sayfa", |app| !app.page().loading);
+        visit(&mut stage, "keşfet", Action::Go(Section::Explore));
+        visit(&mut stage, "sanatçı 1", artist(&daft));
+        visit(&mut stage, "sanatçı 2", artist(&tarkan));
+        visit(&mut stage, "geri (sanatçı 1)", Action::Back);
+        visit(&mut stage, "geri (keşfet)", Action::Back);
+        visit(&mut stage, "ana sayfa", Action::Go(Section::Home));
+        visit(&mut stage, "yine keşfet", Action::Go(Section::Explore));
+        visit(&mut stage, "yine sanatçı 1", artist(&daft));
+        println!("bellekte {} KB kapak", stage.app.covers.bytes() / 1024);
+    }
 }
 
 /// Deneme klasöründe miyiz? Kullanıcının dosyalarına yazan testler bunsuz başlamasın.
@@ -1409,6 +1588,24 @@ fn resim_oynatici() {
     }
 }
 
+/// Girişsiz çalan şarkı yarıda kesilmemeli; inişini ve hâlini iki saniyede bir yazar.
+#[test]
+#[ignore = "internet, ses aygıtı ve TINI_DATA ister"]
+fn misafir_kesintisiz() {
+    trial_folder();
+    let mut stage = Stage::new("kesintisiz", DESKTOP, |s| (s.autoplay, s.stats) = (false, false));
+    let track = songs(&mut stage, "daft punk instant crush")[0].clone();
+    go(&mut stage, Action::Play(track));
+    for i in 0..22 {
+        frames(&mut stage, 2.0);
+        let app = &stage.app;
+        let (at, down) = (app.position(), app.player.downloaded());
+        println!("{:>2} sn: {at:.1} sn çaldı, %{:.0} indi, {:?}, {:?}", i * 2 + 2, down * 100.0, app.phase, app.kbps);
+        assert!(!matches!(app.phase, Phase::Failed(_)), "kesildi");
+    }
+    assert!(stage.app.position() > 38.0);
+}
+
 /// YouTube girişsiz istekleri geri çevirince ne olduğu yazmalı ve kendiliğinden yeni istek
 /// atılmamalı. YouTube yerine hep aynı hatayı veren sahte bir yt-dlp konuyor.
 #[test]
@@ -1419,6 +1616,7 @@ fn resim_engel() {
     let calls = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
     let _ = std::fs::remove_file(&log);
     let mut stage = Stage::new("engel", vec2(1180.0, 740.0), |s| (s.theme, s.stats) = (Theme::Dark, false));
+    stage.app.distrust_guest_route(); // kendi girişsiz yolumuz engele takılmayabiliyor
     let tracks = songs(&mut stage, "daft punk");
     stage.app.queue = tracks;
     (stage.app.current, stage.app.phase) = (Some(0), Phase::Idle);

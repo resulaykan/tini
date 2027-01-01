@@ -6,9 +6,9 @@
 
 use serde_json::Value;
 
-use crate::api::{Kind, Playlist, Track};
+use crate::api::{Kind, Name, Playlist, Track};
 use crate::parse::{
-    SONG_LABELS, all, first, joined, page_type, parse_row, split_dots, thumbnail,
+    SONG_LABELS, all, first, joined, names, page_type, parse_row, read_artist, split_dots, thumbnail,
 };
 
 /// Bir sayfanın adresi.
@@ -47,6 +47,8 @@ pub enum Target {
 pub struct Card {
     pub title: String,
     pub subtitle: String,
+    /// `subtitle` içinde geçen adlar.
+    pub names: Vec<Name>,
     pub thumb: Option<String>,
     pub target: Target,
 }
@@ -63,6 +65,7 @@ impl From<Track> for Card {
         Self {
             title: track.title.clone(),
             subtitle: track.artist.clone(),
+            names: track.credits(),
             thumb: track.thumb.clone(),
             target: Target::Song(track),
         }
@@ -74,6 +77,7 @@ impl From<Playlist> for Card {
         Self {
             title: list.title.clone(),
             subtitle: list.subtitle.replace('\n', " • "),
+            names: list.names.clone(),
             thumb: list.thumb.clone(),
             target: Target::List(list),
         }
@@ -158,6 +162,8 @@ impl Card {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
     pub title: String,
+    /// Başlığa basınca açılan sayfa; `more`dan başkaysa ("Benzer: Tarkan").
+    pub link: Option<Target>,
     /// Başlığın üstündeki küçük yazı.
     pub strapline: String,
     pub items: Items,
@@ -284,10 +290,12 @@ fn collect(node: &Value, out: &mut Vec<Shelf>) {
                         let title = joined(value.pointer("/title/runs"));
                         let more = value.get("bottomEndpoint").and_then(|to| target(to, &title));
                         let items = Items::parse(&value["contents"]);
-                        Shelf { title, strapline: String::new(), items, sideways: false, more }
+                        let strapline = String::new();
+                        Shelf { title, link: None, strapline, items, sideways: false, more }
                     }
                     "gridRenderer" | "gridContinuation" => Shelf {
                         title: joined(value.pointer("/header/gridHeaderRenderer/title/runs")),
+                        link: None,
                         strapline: String::new(),
                         items: Items::parse(&value["items"]),
                         sideways: false,
@@ -311,11 +319,13 @@ fn carousel(shelf: &Value) -> Shelf {
     let header = &shelf["header"]["musicCarouselShelfBasicHeaderRenderer"];
     let title = joined(header.pointer("/title/runs"));
     let more = header.pointer("/moreContentButton/buttonRenderer/navigationEndpoint");
+    let link = header.pointer("/title/runs/0/navigationEndpoint");
     Shelf {
         strapline: joined(header.pointer("/strapline/runs")),
         items: Items::parse(&shelf["contents"]),
         sideways: true,
         more: more.and_then(|to| target(to, &title)),
+        link: link.and_then(|to| target(to, &title)),
         title,
     }
 }
@@ -342,6 +352,7 @@ fn parse_card(card: &Value) -> Option<Card> {
     let runs = card.pointer("/subtitle/runs").and_then(Value::as_array);
     let runs = runs.map(Vec::as_slice).unwrap_or_default();
     let subtitle = runs.iter().filter_map(|run| run["text"].as_str()).collect::<String>();
+    let names = names(runs);
     let thumb = thumbnail(card.get("thumbnailRenderer"));
     let endpoint = card.get("navigationEndpoint")?;
 
@@ -351,43 +362,44 @@ fn parse_card(card: &Value) -> Option<Card> {
         let linked = |part: &&&[Value]| part.iter().any(|run| artist_link(run).is_some());
         let unlabeled = |part: &&&[Value]| !SONG_LABELS.contains(&part[0]["text"].as_str().unwrap_or(""));
         let artist = parts.iter().find(linked).or(parts.iter().find(unlabeled)).copied();
-        let artist = artist.unwrap_or_default();
-        Target::Song(Track {
+        let mut track = Track {
             id: id.as_str()?.to_owned(),
             title: title.clone(),
-            artist: artist.iter().filter_map(|run| run["text"].as_str()).collect(),
-            artist_id: artist.iter().find_map(artist_link),
             thumb: thumb.clone(),
             ..Track::default()
-        })
+        };
+        read_artist(artist.unwrap_or_default(), &mut track);
+        Target::Song(track)
     } else {
         match target(endpoint, &title)? {
             Target::List(list) => Target::List(Playlist {
                 subtitle: subtitle.clone(),
+                names: names.clone(),
                 thumb: thumb.clone(),
                 ..list
             }),
             other => other,
         }
     };
-    Some(Card { title, subtitle, thumb, target })
+    Some(Card { title, subtitle, names, thumb, target })
 }
 
 /// Aramadaki albüm, sanatçı ve liste satırları.
 pub fn row_card(row: &Value) -> Option<Card> {
     let column = |i: usize| {
-        let path = format!("/flexColumns/{i}/musicResponsiveListItemFlexColumnRenderer/text/runs");
-        joined(row.pointer(&path))
+        row.pointer(&format!("/flexColumns/{i}/musicResponsiveListItemFlexColumnRenderer/text/runs"))
     };
-    let (title, subtitle) = (column(0), column(1));
+    let (title, subtitle) = (joined(column(0)), joined(column(1)));
+    let names = column(1).and_then(Value::as_array).map(|runs| names(runs)).unwrap_or_default();
     let thumb = thumbnail(row.get("thumbnail"));
     let target = match target(row.get("navigationEndpoint")?, &title)? {
         Target::List(list) => {
-            Target::List(Playlist { subtitle: subtitle.clone(), thumb: thumb.clone(), ..list })
+            let (subtitle, names, thumb) = (subtitle.clone(), names.clone(), thumb.clone());
+            Target::List(Playlist { subtitle, names, thumb, ..list })
         }
         other => other,
     };
-    Some(Card { title, subtitle, thumb, target })
+    Some(Card { title, subtitle, names, thumb, target })
 }
 
 fn parse_tag(button: &Value) -> Option<Tag> {

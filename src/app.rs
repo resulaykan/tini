@@ -37,8 +37,9 @@ use crate::alarm::Wake;
 use crate::tray::{Press, Tray};
 use crate::translate::{self, Translation};
 use crate::repair::{self, Release, Tool};
-use crate::{autostart, fonts, mixes, solver, theme, ui};
+use crate::{autostart, fonts, mixes, solver, stash, theme, ui};
 
+mod kept;
 mod library;
 mod listening;
 mod mending;
@@ -47,6 +48,7 @@ mod route;
 mod waking;
 
 pub use library::{AddTo, ListForm, address};
+use kept::Kept;
 use library::{Undo, move_item};
 use listening::Listening;
 use mending::Mending;
@@ -269,7 +271,8 @@ enum Msg {
     /// Şarkı açmak için gereken bu programlar bilgisayarda yok.
     Missing(Vec<Tool>),
     SetUp(Result<(), String>),
-    Cover(Key, Picture),
+    /// Resim yoksa indirilemedi.
+    Cover(Key, Option<Picture>),
     Player(u64, Event),
 }
 
@@ -314,6 +317,8 @@ pub struct Page {
     pub number: u64,
     pub loading: bool,
     pub error: Option<String>,
+    /// İçeriğin istendiği an.
+    pub loaded: Instant,
     pub body: Body,
 }
 
@@ -402,6 +407,7 @@ pub struct App {
     pub(crate) focus_search: bool,
     /// En altta hep ana sayfa durur.
     pub(crate) pages: Vec<Page>,
+    kept: Kept,
     pub(crate) queue: Vec<Track>,
     pub(crate) current: Option<usize>,
     pub(crate) phase: Phase,
@@ -540,6 +546,7 @@ impl App {
             query,
             focus_search: false,
             pages: Vec::new(),
+            kept: Kept::default(),
             queue: Vec::new(),
             current: None,
             phase: Phase::Idle,
@@ -1223,14 +1230,17 @@ impl App {
         if self.pages.len() >= DEPTH {
             self.pages.remove(1);
         }
-        self.pages.push(Page { number, loading: true, error: None, body });
+        self.pages.push(Page { number, loading: true, error: None, loaded: Instant::now(), body });
     }
 
     fn open_feed(&mut self, link: Link) {
         // Kitaplığın bölümleri arasında gezmek geçmişte tek sayfa sayılsın.
         let old = self.pages.last().map(|page| &page.body);
         if is_library(&link) && matches!(old, Some(Body::Feed { link, .. }) if is_library(link)) {
-            self.pages.pop();
+            self.close_page();
+        }
+        if self.is_open(|body| body.is_feed(&link)) || self.open_again(|body| body.is_feed(&link)) {
+            return;
         }
         let number = self.new_number();
         self.push(number, Body::Feed { link: link.clone(), feed: Feed::default(), chip: None });
@@ -1243,6 +1253,10 @@ impl App {
     }
 
     fn open_list(&mut self, list: Playlist) {
+        let wanted = |body: &Body| body.is_list(&list.id);
+        if self.is_open(wanted) || self.open_again(wanted) {
+            return;
+        }
         let number = self.new_number();
         let alive = self.load_list(number, list.id.clone());
         let details = Details::default();
@@ -1277,13 +1291,16 @@ impl App {
     fn go(&mut self, section: Section) {
         self.player_page = false;
         self.query.clear();
-        let already_home = section == Section::Home && self.section() == Some(section);
-        self.pages.truncate(1);
+        let already_there = self.section() == Some(section);
+        self.close_pages();
+        if already_there {
+            self.kept.clear(); // aynı yere bir daha basmak "yenile" demek
+        }
         if section == Section::Stats {
             self.open_stats();
         } else if section != Section::Home {
             self.open_feed(Link::new(section.id()));
-        } else if already_home || self.page().error.is_some() {
+        } else if already_there || self.page().error.is_some() {
             self.reload();
         }
     }
@@ -1293,7 +1310,7 @@ impl App {
             return;
         }
         if self.pages.len() > 1 {
-            self.pages.pop();
+            self.close_page();
         }
         self.query = match &self.page().body {
             Body::Search { query, .. } => query.clone(),
@@ -1306,6 +1323,7 @@ impl App {
         let number = self.new_number();
         let Some(page) = self.pages.last_mut() else { return };
         (page.number, page.loading, page.error) = (number, true, None);
+        page.loaded = Instant::now();
         match &mut page.body {
             Body::Feed { link, feed, chip } => {
                 feed.shelves.clear();
@@ -1451,6 +1469,7 @@ impl App {
         self.library_error = failed.map(|e| format!("Oturum silinemedi: {e}"));
         self.addresses.clear();
         self.dialog = None;
+        thread::spawn(stash::clear);
         self.start_over();
     }
 
@@ -1467,6 +1486,7 @@ impl App {
     /// Giriş ya da çıkışla bütün sayfalar değişir.
     fn start_over(&mut self) {
         self.pages.truncate(1);
+        self.kept.clear();
         if let Some(Body::Feed { feed, chip, .. }) = self.pages.last_mut().map(|p| &mut p.body) {
             (*feed, *chip) = (Feed::default(), None);
         }
@@ -2064,6 +2084,9 @@ fn complete(track: &mut Track, full: &Track) {
     }
     if track.album.is_none() && full.album_id.is_some() {
         track.album.clone_from(&full.album);
+    }
+    if track.artists.is_empty() {
+        track.artists.clone_from(&full.artists);
     }
     fill(&mut track.artist_id, &full.artist_id);
     fill(&mut track.album_id, &full.album_id);

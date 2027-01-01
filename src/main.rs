@@ -33,6 +33,7 @@ mod settings;
 mod shell;
 mod solver;
 mod spectrum;
+mod stash;
 mod stats;
 mod stream;
 mod tempo;
@@ -102,6 +103,8 @@ pub fn http_agent() -> ureq::Agent {
         .timeout_per_read(Some(Duration::from_secs(15)))
         // Bağlantı açık kalsın; yeniden kurmak her seferinde ~0,1 sn kaybettiriyor.
         .max_idle_age(Duration::from_secs(120))
+        // Kapakları indiren her thread'in bağlantısı açık kalabilsin.
+        .max_idle_connections_per_host(6)
         .build()
         .into()
 }

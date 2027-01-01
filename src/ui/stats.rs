@@ -196,14 +196,19 @@ fn ranking(ui: &mut Ui, kit: &mut Kit<'_>, title: &str, area: Rect, list: &[Rank
         let about = if artists { format!("En çok: {}", track.title) } else { track.artist.clone() };
         ui.painter().galley(pos2(left, rect.center().y - 19.0), name, c.text);
         let about = line(ui, &about, fonts::regular(13.5), c.muted, width);
-        ui.painter().galley(pos2(left, rect.center().y + 1.0), about, c.muted);
+        let spots = || match artists {
+            true => Vec::new(),
+            false => name_spots(&track.artist, &track.credits()),
+        };
+        let at = pos2(left, rect.center().y + 1.0);
+        let on_name = linked_line(ui, kit.actions, &row, at, about, c.muted, spots);
         if !artists {
             if row.contains_pointer() {
                 kit.hovered = Some(track.id.clone());
             }
             Popup::context_menu(&row).show(|ui| track_menu(ui, track, Row::default(), kit.actions));
         }
-        if row.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        if row.on_hover_cursor(CursorIcon::PointingHand).clicked() && !on_name {
             kit.actions.push(match (&track.artist_id, artists) {
                 (_, false) => Action::Play(track.clone()),
                 (Some(id), true) => Action::Open(Target::Page(Link::new(id))),

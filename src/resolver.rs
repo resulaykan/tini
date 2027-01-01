@@ -64,6 +64,8 @@ impl Source {
 #[derive(Clone, Debug)]
 pub struct StreamInfo {
     pub source: Source,
+    /// Hangi şarkı; yalnızca başka yoldan yeniden sorulabilecekse.
+    song: Option<String>,
     /// Aynı dosyayı veren sunucular, tercih sırasıyla.
     pub urls: Vec<String>,
     pub user_agent: String,
@@ -96,8 +98,22 @@ impl StreamInfo {
         let seconds = seconds.map(|s| s.round() as u32);
         let fallback = fallback_url(&url);
         let urls = std::iter::once(url).chain(fallback).collect();
-        let (loudness, has_high) = (None, None);
-        Ok(Self { source, urls, user_agent, kbps, opens, expires, seconds, loudness, has_high })
+        let (song, loudness, has_high) = (None, None, None);
+        Ok(Self { source, song, urls, user_agent, kbps, opens, expires, seconds, loudness, has_high })
+    }
+
+    /// YouTube girişsiz adresimizle bazen şarkının yalnızca başını verip gerisini reddediyor.
+    /// Aynı dosyayı yt-dlp'nin adresiyle sürdürebiliriz; bulması 5-10 saniye.
+    pub fn spare(&self) -> Option<Self> {
+        let song = self.song.as_deref()?;
+        repair::wait_for_setup();
+        ask_yt_dlp(song, None, &FORMATS[1..]).ok()
+    }
+
+    #[cfg(test)]
+    pub fn local(url: &str) -> Self {
+        let info = Self::new(Source::Guest, "https://x".into(), USER_AGENT.into(), None, None);
+        Self { urls: vec![url.to_owned()], ..info.unwrap() }
     }
 
     /// Adresler birkaç saat geçerli. Bitmesine az kalmışsa bayat sayıyoruz.
@@ -190,7 +206,8 @@ fn ask_as_guest(video_id: &str, client: &Client) -> Result<StreamInfo, String> {
     // Burada olduğu gibi yazıyor, site için gelen yanıttaki gibi farkı değil.
     let loudness = page.pointer("/playerConfig/audioConfig/trackAbsoluteLoudnessLkfs");
     let loudness = loudness.and_then(Value::as_f64).map(|lufs| lufs as f32);
-    Ok(StreamInfo { loudness, ..describe(Source::Guest, format, url)? })
+    let song = Some(video_id.to_owned());
+    Ok(StreamInfo { song, loudness, ..describe(Source::Guest, format, url)? })
 }
 
 fn guest_format<'a>(page: &'a Value, video_id: &str) -> Result<&'a Value, String> {
@@ -455,6 +472,64 @@ mod tests {
         assert!(guest_format(&page("OK", "b"), "a").is_err());
         assert!(is_robot_check(&guest_format(&page("LOGIN_REQUIRED", "a"), "a").unwrap_err()));
         assert!(guest_format(&Value::Null, "a").is_err());
+    }
+
+    /// Uygulamadaki gibi önce başı iner, sonra devamı istenir; aradaki bekleme sorun olmamalı.
+    #[test]
+    #[ignore = "internet ister"]
+    fn guest_song_continues_after_its_head() {
+        let agent = crate::http_agent();
+        let login = std::sync::Arc::new(crate::login::Keeper::new(None));
+        let client = Client::new(agent.clone(), login, true);
+        std::thread::scope(|scope| {
+            for (id, pause) in [("khnokW3Mw24", 0), ("khnokW3Mw24", 1), ("4D7u5KF7SP8", 4)] {
+                let (client, agent) = (&client, agent.clone());
+                scope.spawn(move || {
+                    let info = resolve(id, client, Source::Guest).unwrap();
+                    let download = crate::stream::Download::start_head(agent, info).unwrap();
+                    while !download.has_head() && download.error().is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(pause));
+                    let head = download.progress();
+                    assert_eq!(download.error(), None, "{id}");
+                    download.resume();
+                    let started = std::time::Instant::now();
+                    while download.progress() < 1.0 && download.error().is_none() && started.elapsed().as_secs() < 25 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    println!(
+                        "{id} {pause} sn: başı %{:.0}, sonra {:.2?} içinde %{:.0}, {:?}",
+                        head * 100.0, started.elapsed(), download.progress() * 100.0, download.error()
+                    );
+                    assert_eq!(download.progress(), 1.0, "{id}");
+                });
+            }
+        });
+    }
+
+    /// Yarıda reddedilirse yt-dlp'nin adresinden sürüyoruz; ikisi baytı baytına aynı olmalı.
+    #[test]
+    #[ignore = "internet ve yt-dlp ister"]
+    fn the_spare_is_the_same_file() {
+        let login = std::sync::Arc::new(crate::login::Keeper::new(None));
+        let client = Client::new(crate::http_agent(), login, true);
+        std::thread::scope(|scope| {
+            for id in ["khnokW3Mw24", "4D7u5KF7SP8", "hQfhk3VH8tE"] {
+                let client = &client;
+                scope.spawn(move || {
+                    let info = resolve(id, client, Source::Guest).unwrap();
+                    let started = std::time::Instant::now();
+                    let spare = info.spare().expect("yedek adres yok");
+                    println!("{id}: yedek {:.1?} sonra", started.elapsed());
+                    assert_eq!((info.source, spare.source), (Source::Guest, Source::Anonymous));
+                    for name in ["itag", "clen", "lmt"] {
+                        let of = |info: &StreamInfo| parameter(&info.urls[0], name).map(str::to_owned);
+                        assert!(of(&info).is_some() && of(&info) == of(&spare), "{id} {name}");
+                    }
+                });
+            }
+        });
     }
 
     /// Girişsiz şarkı da bir saniyeden kısa sürede ve tam olarak gelmeli; yt-dlp ve Node

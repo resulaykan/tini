@@ -8,6 +8,8 @@ Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi.
 - Çalma listeleri: ekleme, çıkarma, sürükleyerek sıralama, yeni liste, düzenleme, silme
 - Kitaplığa ekleme, sanatçıya abone olma, beğenme; bunlar hesabında da değişir
 - Şarkıya çift tık ya da solundaki oynat düğmesine tek tık başlatır, durdurur. Tek tık boştur.
+- Sanatçı ve albüm adları her ekranda tıklanır, kendi sayfasını açar; alttaki çubukta şarkının adı
+  oynatıcı sayfasını açar. YouTube'un sayfa vermediği adlar düz yazı kalır.
 - Şarkıyla birlikte akan sözler; bir satıra tıklayınca oradan çalar. Yabancı sözlerin altında
   istersen Türkçesi (sözlerin sağ altındaki düğme)
 - Çalma sırası (sürükle, temizle, liste olarak kaydet), radyo ve havaları, otomatik çalma, tekrar
@@ -97,6 +99,17 @@ Paket yalnızca yt-dlp'nin resmi adresinden iner, yayımlanan SHA-256 özetiyle 
 4. **Premium yoksa boşuna denemiyor.** 256 kbps açılmayan hesapta doğrudan girişsiz yoldan
    başlanıyor (`app/route.rs`). YouTube girişsiz istekleri geri çevirmeye başlarsa Tını 10 dakika
    kendiliğinden istek atmıyor.
+5. **Yarıda kesilirse sürdürüyor.** YouTube girişsiz adresle bazen şarkının yalnızca başını veriyor. O
+   zaman aynı dosyanın yt-dlp'den gelen adresi bulunup (~6 sn) indirme kaldığı yerden sürüyor; dinleyen
+   o sırada inmiş olan ~20 saniyeyi dinliyor.
+
+## Sayfalar ve kapaklar
+
+- Son açılan 8 sayfa beş dakika saklanıyor (`app/kept.rs`): geri dönünce ya da aynı yere yeniden
+  girince internete sorulmuyor. Bulunduğun bölüme bir daha basmak sayfayı yeniler.
+- İnen kapaklar `%LOCALAPPDATA%\Tini\kapaklar` klasöründe de duruyor (`stash.rs`), en çok 48 MB; en
+  uzun süredir görülmeyenler silinir. Uygulama yeniden açılınca kapaklar oradan gelir. "Çıkış yap" klasörü
+  boşaltır.
 
 ## Kullanım
 
@@ -177,7 +190,7 @@ görebilenlere gösterir. Duraklatınca profilden kalkar.
   işlemciyle çiziyor, o da yalnızca değişen yerleri.
 - Çalan şarkı RAM'de değil, kapanınca silinen geçici bir dosyada duruyor.
 - Yazı tipleri belleğe okunmuyor, Windows'un ortak kopyası kullanılıyor.
-- Kapaklar tam ekrandaki boylarında saklanıyor.
+- Kapaklar tam ekrandaki boylarında saklanıyor, bellekte en çok 10 MB; gerisi diskten geliyor.
 - Pencere saatin yanına saklanınca resmi de bellekten siliniyor.
 
 Yeni bir şarkının adresi aranırken yarım saniyeliğine ayrı bir Node süreci (yedek yolda birkaç

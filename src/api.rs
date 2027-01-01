@@ -27,12 +27,23 @@ const HEADSET: (&str, &str) = ("VISIONOS", "1.02");
 /// "Beğendiğiniz müzikler" listesinin sabit kimliği.
 pub const LIKED: &str = "VLLM";
 
+/// Bir yazının içinde geçen, kendi sayfası olan ad: sanatçı, albüm, podcast…
+#[derive(Clone, Debug, PartialEq)]
+pub struct Name {
+    pub text: String,
+    /// Sayfasının kimliği.
+    pub id: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    /// Sanatçının, birden çoksa ilkinin kimliği.
     pub artist_id: Option<String>,
+    /// `artist` tek bir addan oluşmuyorsa ("A ve B") içindeki adlar.
+    pub artists: Vec<Name>,
     pub album: Option<String>,
     pub album_id: Option<String>,
     pub seconds: Option<u32>,
@@ -42,6 +53,14 @@ pub struct Track {
     /// Kitaplıkta mı? `None`: bilinmiyor ya da eklenemez (klip, podcast…).
     pub saved: Option<bool>,
     pub origin: Option<Origin>,
+}
+
+impl Track {
+    /// `artist` yazısının içinde geçen, sayfası olan adlar.
+    pub fn credits(&self) -> Vec<Name> {
+        let one = self.artist_id.iter().map(|id| Name { text: self.artist.clone(), id: id.clone() });
+        if self.artists.is_empty() { one.collect() } else { self.artists.clone() }
+    }
 }
 
 /// Satırı bulunduğu yerden çıkarmaya yarayan anahtar.
@@ -58,6 +77,8 @@ pub struct Playlist {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    /// `subtitle` içinde geçen adlar.
+    pub names: Vec<Name>,
     pub thumb: Option<String>,
 }
 
@@ -288,7 +309,7 @@ impl Client {
                 target => {
                     let header = self.feed(&Link::new(id))?.header.ok_or_else(nothing)?;
                     let (title, thumb) = (header.title, header.thumb);
-                    Ok(vec![Card { title, subtitle: "Sanatçı".into(), thumb, target }])
+                    Ok(vec![Card { title, subtitle: "Sanatçı".into(), names: Vec::new(), thumb, target }])
                 }
             },
             Place::Path(path) => {
@@ -778,6 +799,63 @@ mod tests {
         assert!(two.next.is_none());
         assert!(one.tracks.iter().all(|t| t.seconds.is_some() && !t.artist.is_empty()));
         assert!(matches!(client.playlists(), Err(ApiError::SignedOut)));
+    }
+
+    /// Yazılardaki adların kaçı tıklanabiliyor? Oturum varsa hesabın sayfalarında da sayar;
+    /// yalnızca sayıları yazar, hiçbir şeyi değiştirmez.
+    #[test]
+    #[ignore = "internet ister"]
+    fn names_have_pages() {
+        let session = Session::load();
+        println!("oturum: {}", session.is_some());
+        let client = &Client::new(crate::http_agent(), Arc::new(Keeper::new(session)), true);
+        let count = |place: &str, feed: Feed| {
+            for shelf in feed.shelves {
+                let (mut songs, mut cards) = ([0; 4], [0; 4]);
+                let mut add = |track: &Track| {
+                    let named = track.credits().iter().all(|name| track.artist.contains(&name.text));
+                    assert!(named, "ad yazıda geçmiyor");
+                    songs[0] += 1;
+                    songs[1] += usize::from(!track.credits().is_empty());
+                    songs[2] += usize::from(track.artists.len() > 1);
+                    songs[3] += usize::from(track.album_id.is_some());
+                };
+                match &shelf.items {
+                    crate::feed::Items::Tracks(tracks) => tracks.iter().for_each(&mut add),
+                    crate::feed::Items::Cards(list) => list.iter().for_each(|card| {
+                        match &card.target {
+                            Target::Song(track) => add(track),
+                            Target::List(_) => {
+                                cards[0] += 1;
+                                cards[1] += usize::from(!card.names.is_empty());
+                            }
+                            _ => cards[2] += 1,
+                        }
+                        assert!(card.names.iter().all(|name| card.subtitle.contains(&name.text)));
+                    }),
+                    crate::feed::Items::Tags(_) => continue,
+                }
+                println!(
+                    "{place:<9} şarkı {} (sanatçılı {}, çok sanatçılı {}, albümlü {}); liste {} (adlı {}), sayfa {}; başlığı açılıyor: {}",
+                    songs[0], songs[1], songs[2], songs[3], cards[0], cards[1], cards[2],
+                    shelf.link.is_some() || shelf.more.is_some(),
+                );
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| count("arama", client.search("ezhel murda", Kind::All).unwrap()));
+            for (place, id) in [
+                ("ana sayfa", "FEmusic_home"),
+                ("keşfet", "FEmusic_explore"),
+                ("geçmiş", "FEmusic_history"),
+                ("kitaplık", crate::app::LIBRARY_SONGS),
+            ] {
+                scope.spawn(move || match client.feed(&Link::new(id)) {
+                    Ok(feed) => count(place, feed),
+                    Err(e) => println!("{place}: {e}"),
+                });
+            }
+        });
     }
 
     /// Aramanın bütün türleri, devam sayfası, öneriler, radyo havaları ve zamanlı sözler.

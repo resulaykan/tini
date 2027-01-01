@@ -10,7 +10,7 @@ use egui::{
 use super::settings::{speed_text, tempo_controls};
 use super::widgets::*;
 use super::{PADDING, divider, lyrics, pages, region};
-use crate::api::{Addition, Rating};
+use crate::api::{Addition, Rating, Track};
 use crate::app::{Action, App, Panel, Phase, SLEEP_MINUTES, Sleep, Tab, Lazy};
 use crate::fonts;
 use crate::icons::{self, Icon};
@@ -48,9 +48,6 @@ impl App {
         let Some(track) = self.current_track().cloned() else { return };
         // Boş yerine tıklanınca oynatıcı sayfası açılıp kapansın; düğmeler bunun üstünde.
         let ground = ui.interact(bar, ui.scope_id().with("ground"), Sense::click());
-        if ground.clicked() {
-            actions.push(Action::PlayerPage(!self.player_page));
-        }
         let y = bar.center().y;
         let total = track.seconds.map_or(0.0, f64::from);
         let position = match self.scrub {
@@ -67,7 +64,11 @@ impl App {
         let middle = bar.center().x.min(bar.right() - right_width(bar) - half).round();
 
         let left = Rect::from_x_y_ranges(bar.left() + EDGE..=middle - half, bar.y_range());
-        self.now_playing(ui, &track, left, actions);
+        let on_name = self.now_playing(ui, &track, left, &ground, actions);
+        // Alışkanlıkla çift tıklanınca açıldığı gibi kapanmasın.
+        if ground.clicked() && !on_name && first_press(ui, ground.id) {
+            actions.push(Action::PlayerPage(!self.player_page));
+        }
 
         // Rakamların kuyruğu yok: satırın ortası göze bir piksel aşağıda geliyor.
         let write = |side: f32, align: Align2, text: String, color: Color32| {
@@ -109,22 +110,38 @@ impl App {
         }
     }
 
-    /// Soldaki kapak, ad ve beğeni düğmeleri.
-    fn now_playing(&mut self, ui: &mut Ui, track: &crate::api::Track, area: Rect, actions: &mut Vec<Action>) {
+    /// Soldaki kapak, ad ve beğeni düğmeleri. Fare sanatçının ya da albümün adındaysa `true`;
+    /// kapak ve şarkının adı çubuğun kendisi gibi oynatıcı sayfasını açar.
+    fn now_playing(
+        &mut self,
+        ui: &mut Ui,
+        track: &Track,
+        area: Rect,
+        ground: &Response,
+        actions: &mut Vec<Action>,
+    ) -> bool {
         let c = colors();
         const COVER: f32 = 48.0;
         const GAPS: f32 = 12.0 + 8.0;
         let around = COVER + GAPS + 3.0 * BUTTON;
         let text_width = area.width() - around;
         let title = line(ui, &track.title, fonts::bold(15.0), c.text, text_width);
+        let mut spots = Vec::new();
         let (below, color) = match &self.phase {
             Phase::Failed(e) => (e.clone(), c.error),
             _ => {
                 // Tek şarkılık albümlerin adı şarkınınkiyle aynı; iki kez yazmayalım.
                 let same = |album: &&String| album.trim().to_lowercase() == track.title.trim().to_lowercase();
                 let album = track.album.as_ref().filter(|album| !same(album));
-                let album = album.map(|album| format!(" • {album}"));
-                (track.artist.clone() + &album.unwrap_or_default(), c.muted)
+                spots = name_spots(&track.artist, &track.credits());
+                let mut text = track.artist.clone();
+                if let Some(album) = album {
+                    text += if text.is_empty() { "" } else { " • " };
+                    let open = album_of(track).map(Action::Open);
+                    spots.extend(open.map(|open| (text.len()..text.len() + album.len(), open)));
+                    text += album;
+                }
+                (text, c.muted)
             }
         };
         let subtitle = line(ui, &below, fonts::regular(13.0), color, text_width);
@@ -133,13 +150,23 @@ impl App {
         let cover = Rect::from_min_size(cover, vec2(COVER, COVER));
 
         let liked = self.just_liked(&track.id);
+        let open = self.player_page;
         let mut kit = kit!(self, actions);
         let tint = kit.cover(ui, track.thumb.as_deref(), cover);
         let height = title.size().y + subtitle.size().y;
         let text = pos2(cover.right() + 12.0, (area.center().y - height / 2.0).round() - 1.0);
         let second = text + vec2(0.0, title.size().y);
-        ui.painter().galley(text, title, c.text);
-        ui.painter().galley(second, subtitle, color);
+        let bigger = || vec![(0..track.title.len(), Action::PlayerPage(true))];
+        // Tıklamasını çubuk kendisi karşılıyor; buradan yalnızca görünüşü geliyor.
+        linked_line(ui, &mut Vec::new(), ground, text, title, c.text, bigger);
+        let on_name = linked_line(ui, kit.actions, ground, second, subtitle, color, || spots);
+        if ground.hover_pos().is_some_and(|pointer| cover.contains(pointer)) {
+            let shade = CornerRadius::same(crate::covers::radius(COVER) as u8);
+            ui.painter().rect_filled(cover, shade, Color32::from_black_alpha(130));
+            let icon = if open { icons::DOWN } else { icons::UP };
+            icons::paint(ui, icon, cover.center(), 26.0, Color32::WHITE);
+            ui.set_cursor_icon(CursorIcon::PointingHand);
+        }
         if let Phase::Failed(e) = kit.phase {
             let rect = Rect::from_min_size(text, vec2(text_width, COVER));
             ui.interact(rect, ui.scope_id().with("error"), Sense::hover()).on_hover_text(e);
@@ -179,6 +206,7 @@ impl App {
         let more = bar_icon(ui, "more", icons::MORE, place(2.0), "Diğer seçenekler", Look::Quiet);
         Popup::menu(&more).show(|ui| track_menu(ui, track, Row::default(), kit.actions));
         self.look.track_tint = tint.or(self.look.track_tint);
+        on_name
     }
 
     /// Bu şarkı az önce beğenildiyse animasyonun neresindeyiz (0'dan 1'e).

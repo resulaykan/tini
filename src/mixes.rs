@@ -47,12 +47,14 @@ pub fn shelf(plays: &[Play], now: i64) -> Option<Shelf> {
         let thumb = tracks.first()?.thumb.clone();
         let subtitle = format!("{} şarkı • {}", tracks.len(), artists(&tracks));
         let (title, about) = (title.to_owned(), about.to_owned());
-        let list = Playlist { id: id.into(), title: title.clone(), subtitle: about, thumb: thumb.clone() };
-        Some(Card { title, subtitle, thumb, target: Target::List(list) })
+        let (id, names) = (id.into(), Vec::new());
+        let list = Playlist { id, title: title.clone(), subtitle: about, names, thumb: thumb.clone() };
+        Some(Card { title, subtitle, names: Vec::new(), thumb, target: Target::List(list) })
     };
     let cards = MIXES.into_iter().filter_map(card).collect::<Vec<_>>();
     (!cards.is_empty()).then(|| Shelf {
         title: "Sana özel karışıklar".into(),
+        link: None,
         strapline: String::new(),
         items: Items::Cards(cards),
         sideways: true,

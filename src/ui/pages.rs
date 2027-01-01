@@ -295,7 +295,9 @@ fn shelf_title(
     }
     let strapline = !shelf.strapline.is_empty();
     let height = if strapline { 100.0 } else { 86.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let target = shelf.link.as_ref().or(shelf.more.as_ref());
+    let sense = if target.is_some() { Sense::click() } else { Sense::hover() };
+    let (rect, ground) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     let bottom = rect.bottom() - 16.0;
     let mut left = rect.left();
     if let Some(photo) = photo.filter(|_| strapline) {
@@ -317,7 +319,9 @@ fn shelf_title(
     }
     let width = right.x - left;
     let title = line(ui, &shelf.title, fonts::bold(26.0), c.text, width);
-    ui.painter().galley(pos2(left, bottom - title.size().y), title, c.text);
+    let at = pos2(left, bottom - title.size().y);
+    let spot = || target.map(|target| (0..shelf.title.len(), Action::Open(target.clone())));
+    linked_line(ui, kit.actions, &ground, at, title, c.text, || spot().into_iter().collect());
     if strapline {
         let text = line(ui, &shelf.strapline, fonts::regular(13.5), c.muted, width);
         ui.painter().galley(pos2(left, bottom - 54.0), text, c.muted);
@@ -430,22 +434,25 @@ fn tall_header(
     );
     kit.tint = kit.cover(ui, list.thumb.as_deref(), cover);
     let mut y = cover.bottom() + 20.0;
-    let mut centered = |text: std::sync::Arc<egui::Galley>, color, gap: f32| {
+    let mut place = |text: &egui::Galley, gap: f32| {
         let at = pos2(area.center().x - text.size().x / 2.0, y);
         y += text.size().y + gap;
-        ui.painter().galley(at, text, color);
+        at
     };
     let title = &list.title;
     // Uzun adlar iki satıra bölünmesin diye küçülür.
     let size = if title.chars().count() > 34 { 19.0 } else { 24.0 };
-    centered(wrapped(ui, title, fonts::bold(size), c.text, area.width()), c.text, 8.0);
-    for part in list.subtitle.lines().take(3) {
-        centered(line(ui, part, fonts::regular(13.5), c.muted, area.width()), c.muted, 3.0);
+    let title = wrapped(ui, title, fonts::bold(size), c.text, area.width());
+    ui.painter().galley(place(&title, 8.0), title, c.text);
+    for (i, part) in list.subtitle.lines().take(3).enumerate() {
+        let text = line(ui, part, fonts::regular(13.5), c.muted, area.width());
+        named_line(ui, kit.actions, i, place(&text, 3.0), text, &list.names);
     }
     // Kendi sayfası yüklenince sayıyı ve süreyi YouTube zaten yazıyor.
     if list.subtitle.lines().count() < 2 {
         let text = summary(page, list, tracks);
-        centered(line(ui, &text, fonts::regular(13.5), c.muted, area.width()), c.muted, 0.0);
+        let text = line(ui, &text, fonts::regular(13.5), c.muted, area.width());
+        ui.painter().galley(place(&text, 0.0), text, c.muted);
     }
     let center = pos2(area.center().x, y + 46.0);
     list_buttons(ui, kit, [-111.0, -60.0, 0.0, 60.0, 111.0].map(|x| center + vec2(x, 0.0)), list, details, tracks);
@@ -519,8 +526,13 @@ fn flat_header(
     let width = area.right() - left;
     let title = line(ui, &list.title, fonts::bold(28.0), c.text, width);
     ui.painter().galley(pos2(left, cover.top()), title, c.text);
-    let about = line(ui, &summary(page, list, tracks), fonts::regular(14.0), c.muted, width);
-    ui.painter().galley(pos2(left, cover.top() + 42.0), about, c.muted);
+    // Tek satır yer var: sanatçısı ve ne kadar sürdüğü.
+    let mut about = summary(page, list, tracks);
+    if let Some(first) = list.subtitle.lines().next().filter(|_| !list.names.is_empty()) {
+        about = format!("{first} • {about}");
+    }
+    let about = line(ui, &about, fonts::regular(14.0), c.muted, width);
+    named_line(ui, kit.actions, 0, pos2(left, cover.top() + 42.0), about, &list.names);
     let first = pos2(left + 28.0, cover.bottom() - 28.0);
     let places = [168.0, 60.0, 0.0, 114.0, 219.0].map(|x| first + vec2(x, 0.0));
     list_buttons(ui, kit, places, list, details, tracks);
@@ -610,9 +622,16 @@ pub(super) fn top_view(ui: &mut Ui, kit: &mut Kit<'_>, top: &Top) {
     let left = cover.right() + 22.0;
     let width = rect.right() - left - 16.0;
     let title = line(ui, &top.card.title, fonts::bold(25.0), c.text, width);
-    ui.painter().galley(pos2(left, cover.top() + 14.0), title, c.text);
+    let spots = || match &top.card.target {
+        Target::Song(_) => Vec::new(),
+        target => vec![(0..top.card.title.len(), Action::Open(target.clone()))],
+    };
+    let at = pos2(left, cover.top() + 14.0);
+    let mut on_name = linked_line(ui, kit.actions, &ground, at, title, c.text, spots);
     let about = line(ui, &top.card.subtitle, fonts::regular(14.0), c.muted, width);
-    ui.painter().galley(pos2(left, cover.top() + 52.0), about, c.muted);
+    let spots = || name_spots(&top.card.subtitle, &top.card.names);
+    let at = pos2(left, cover.top() + 52.0);
+    on_name |= linked_line(ui, kit.actions, &ground, at, about, c.muted, spots);
 
     let play = match (&top.card.target, &top.shuffle) {
         (Target::Song(track), _) => {
@@ -637,12 +656,12 @@ pub(super) fn top_view(ui: &mut Ui, kit: &mut Kit<'_>, top: &Top) {
     }
     match &top.card.target {
         Target::Song(track) => {
-            if ground.double_clicked() && !pressed {
+            if ground.double_clicked() && !pressed && !on_name {
                 kit.actions.push(Action::Play(track.clone()));
             }
         }
         target => {
-            if ground.on_hover_cursor(CursorIcon::PointingHand).clicked() && !pressed {
+            if ground.on_hover_cursor(CursorIcon::PointingHand).clicked() && !pressed && !on_name {
                 kit.actions.push(Action::Open(target.clone()));
             }
         }

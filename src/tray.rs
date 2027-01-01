@@ -335,7 +335,7 @@ impl Menu {
             self.asked = Some(wanted.clone());
             let (agent, arrived, window) = (self.agent.clone(), self.arrived.clone(), self.window.0 as isize);
             thread::spawn(move || {
-                if let Some(picture) = covers::fetch(&agent, wanted.0.clone(), wanted.1) {
+                if let Some(picture) = covers::fetch(&agent, &wanted.0, wanted.1) {
                     let _ = arrived.send((wanted, picture));
                     post(window, COVER);
                 }
