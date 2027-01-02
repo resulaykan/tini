@@ -387,11 +387,13 @@ impl Place {
         let at = pixels(place);
         let over = holes.iter().filter(|hole| hole.intersects(place));
         let holes = over.map(|hole| pixels(hole.translate(-place.min.to_vec2()))).collect();
-        (at[2] - at[0] > 2 && at[3] - at[1] > 2).then_some(Self { at, scale, holes })
+        let new = Self { at, scale, holes };
+        new.size().iter().all(|side| *side > 2).then_some(new)
     }
 
+    /// Boş bir yerin kenarları sonsuzda olabiliyor, çıkarma taşmasın.
     fn size(&self) -> [i32; 2] {
-        [self.at[2] - self.at[0], self.at[3] - self.at[1]]
+        [self.at[2].saturating_sub(self.at[0]), self.at[3].saturating_sub(self.at[1])]
     }
 }
 
