@@ -15,9 +15,7 @@ use crate::theme::colors;
 /// Öneri listesinin durumu.
 #[derive(Default)]
 pub struct Dropdown {
-    pub(super) open: bool,
-    /// Öneri listesinin bu karede ekranda kapladığı alan (video maskesi için).
-    pub(super) rect: Option<Rect>,
+    open: bool,
     /// Ok tuşlarıyla gelinen satır.
     picked: Option<usize>,
 }
@@ -65,7 +63,7 @@ impl App {
             field.request_focus();
         }
         if field.changed() || field.gained_focus() {
-            self.look.dropdown = Dropdown { open: true, rect: None, picked: None };
+            self.look.dropdown = Dropdown { open: true, picked: None };
             actions.push(Action::Suggest(self.query.clone()));
         }
         if field.lost_focus() {
@@ -138,11 +136,9 @@ impl App {
                 }
             }
         });
-        self.look.dropdown.rect = Some(shown.response.rect);
         if let Some(action) = chosen {
             actions.push(action);
             self.look.dropdown.open = false;
-            self.look.dropdown.rect = None;
             ui.memory_mut(|m| m.surrender_focus(id));
         }
         let outside = ui.input(|i| {
@@ -151,7 +147,6 @@ impl App {
         });
         if outside {
             self.look.dropdown.open = false;
-            self.look.dropdown.rect = None;
         }
     }
 }

@@ -112,7 +112,7 @@ pub fn from_lrclib(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
             .config()
             .timeout_global(Some(Duration::from_secs(4)))
             .build()
-            .header("User-Agent", "Tini/0.3.0 (macOS)");
+            .header("User-Agent", "Tini");
         for (k, v) in params {
             req = req.query(*k, v);
         }

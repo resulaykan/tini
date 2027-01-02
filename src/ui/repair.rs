@@ -127,6 +127,7 @@ fn notice(
     let c = colors();
     let size = vec2(WIDTH.min(area.width() - 48.0), 68.0);
     let rect = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, area.top() + 10.0), size);
+    super::clip::keep_above(ui, rect);
     region(ui, "notice", rect, |ui| {
         ui.interact(rect, ui.scope_id().with("body"), Sense::click()); // altına tıklanmasın
         let round = CornerRadius::same(10);

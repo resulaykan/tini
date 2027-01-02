@@ -212,7 +212,7 @@ impl Download {
         range: Range<u64>,
     ) -> Result<(), Failure> {
         let mut at = range.start;
-        let response = race(agent, info, range)?;
+        let response = race(agent, &info.urls, &info.user_agent, Some(range))?;
         let total = response
             .headers()
             .get("content-range")
@@ -297,34 +297,37 @@ fn temp_file(path: &Path) -> io::Result<File> {
 /// Aynı parçayı sunuculardan kısa arayla ister, ilk yanıt vereni kullanır.
 fn race(
     agent: &ureq::Agent,
-    info: &StreamInfo,
-    range: Range<u64>,
+    urls: &[String],
+    user_agent: &str,
+    range: Option<Range<u64>>,
 ) -> Result<Response<Body>, Failure> {
-    let range = format!("bytes={}-{}", range.start, range.end - 1);
+    let range = range.map(|range| format!("bytes={}-{}", range.start, range.end - 1));
     let mut candidates = {
         let avoid = AVOID.lock().unwrap();
-        let good = info.urls.iter().filter(|url| !avoid.contains(host(url)));
+        let good = urls.iter().filter(|url| !avoid.contains(host(url)));
         let good = good.cloned().collect::<Vec<_>>();
-        if good.is_empty() { info.urls.clone() } else { good }.into_iter()
+        if good.is_empty() { urls.to_vec() } else { good }.into_iter()
     };
     let (tx, rx) = mpsc::channel();
     let mut running = Vec::new();
-    let mut error = Failure::Other("ses adresi yok".into());
+    let mut error = Failure::Other("adres yok".into());
     loop {
         if let Some(url) = candidates.next() {
             running.push(url.clone());
-            let (agent, tx, user_agent) = (agent.clone(), tx.clone(), info.user_agent.clone());
+            let (agent, tx, user_agent) = (agent.clone(), tx.clone(), user_agent.to_owned());
             let range = range.clone();
             thread::spawn(move || {
-                let response = agent
+                let request = agent
                     .get(&url)
                     .config()
                     .timeout_connect(Some(CONNECT_TIMEOUT))
                     .build()
-                    .header("User-Agent", user_agent)
-                    .header("Range", range)
-                    .call();
-                let _ = tx.send((url, response));
+                    .header("User-Agent", user_agent);
+                let request = match range {
+                    Some(range) => request.header("Range", range),
+                    None => request,
+                };
+                let _ = tx.send((url, request.call()));
             });
         } else if running.is_empty() {
             return Err(error);
@@ -352,6 +355,20 @@ fn race(
             Err(_) => return Err(Failure::Other("sunucular yanıt vermiyor".into())),
         }
     }
+}
+
+/// Küçük bir dosyayı (klibin bir parçasını) olduğu gibi belleğe indirir.
+#[cfg(windows)]
+pub fn piece(
+    agent: &ureq::Agent,
+    urls: &[String],
+    user_agent: &str,
+    range: Option<Range<u64>>,
+) -> Result<Vec<u8>, String> {
+    let response = race(agent, urls, user_agent, range).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    response.into_body().into_reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 fn host(url: &str) -> &str {

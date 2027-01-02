@@ -51,7 +51,6 @@ mod translate;
 mod tray;
 mod ui;
 mod update;
-#[cfg(target_os = "macos")]
 mod video;
 
 use std::process::ExitCode;

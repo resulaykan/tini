@@ -29,6 +29,7 @@ macro_rules! kit {
 }
 
 mod alarm;
+mod clip;
 mod dialogs;
 mod lyrics;
 mod pages;
@@ -99,11 +100,7 @@ impl Look {
 impl App {
     pub(crate) fn draw(&mut self, ui: &mut Ui) -> Vec<Action> {
         theme::choose(ui.ctx(), &self.settings);
-        self.look.dropdown.rect = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.video_rect = None;
-        }
+        self.clip.place = None;
         let mut actions = Vec::new();
         self.shortcuts(ui, &mut actions);
 
@@ -149,19 +146,9 @@ impl App {
         window_edges(ui, window);
         self.dialog_view(ui, &mut actions);
 
-        #[cfg(target_os = "macos")]
-        {
-            let cutout = self.look.dropdown.rect.filter(|_| self.look.dropdown.open);
-            let can_show = self.video_mode
-                && self.player_page
-                && page >= 0.99
-                && self.dialog.is_none()
-                && !Popup::is_any_open(ui.ctx());
-            self.sync_video(can_show, cutout);
-            if can_show && self.video_player.status() != crate::video::Status::Ready {
-                ui.ctx().request_repaint_after(Duration::from_millis(120));
-            }
-        }
+        // Ayarlar gibi pencereler altlarını karartıyor; klip karartılamadığı için o sırada saklanıyor.
+        let shown = self.clip.on && self.player_page && page >= 0.99 && self.dialog.is_none();
+        self.sync_clip(shown, clip::above(ui.ctx()), ui.pixels_per_point());
 
         if self.phase == Phase::Playing {
             // Süre göstergesi için saniyede 2 kare yeter; arkada duruyorsa 1 kare.
@@ -210,9 +197,8 @@ impl App {
             (Key::Q, Action::PlayerPage(!self.player_page)),
         ];
         actions.extend(simple.into_iter().filter(|(key, _)| pressed(*key)).map(|(_, action)| action));
-        #[cfg(target_os = "macos")]
         if self.player_page && pressed(Key::V) {
-            actions.push(Action::VideoMode(!self.video_mode));
+            actions.push(Action::VideoMode(!self.clip.on));
         }
         if pressed(Key::R) {
             let repeat = self.settings.repeat.next();
@@ -539,6 +525,7 @@ impl App {
         let text = line(ui, text, fonts::regular(14.0), c.inverse(), area.width() - 80.0);
         let size = text.size() + vec2(32.0, 24.0);
         let rect = Rect::from_min_size(area.left_bottom() + vec2(24.0, -24.0 - size.y), size);
+        clip::keep_above(ui, rect);
         ui.painter().rect_filled(rect, CornerRadius::same(6), c.text);
         ui.painter().galley(rect.min + vec2(16.0, 12.0), text, c.inverse());
     }

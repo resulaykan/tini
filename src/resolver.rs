@@ -370,11 +370,17 @@ fn percent_encode(text: &str) -> String {
 }
 
 /// YouTube her adreste yedek sunucuyu da bildirir: `mn=<asıl>,<yedek>` ve `fvip=<numara>`.
-/// Sitenin kendi oynatıcısı da asıl sunucuya ulaşamayınca buna geçer.
-fn fallback_url(url: &str) -> Option<String> {
-    let (_, node) = parameter(url, "mn")?.split_once("%2C")?;
-    let number = parameter(url, "fvip")?;
+/// Sitenin kendi oynatıcısı da asıl sunucuya ulaşamayınca buna geçer. Kliplerin parçalarında
+/// aynı bilgiler `/mn/<asıl>,<yedek>/…/fvip/<numara>/` diye yazıyor.
+pub fn fallback_url(url: &str) -> Option<String> {
     let (_, path) = url.strip_prefix("https://")?.split_once('/')?;
+    let part = |name: &str| {
+        let mut parts = path.split('/').skip_while(|part| *part != name);
+        parameter(url, name).or_else(|| parts.nth(1))
+    };
+    let nodes = part("mn")?;
+    let (_, node) = nodes.split_once("%2C").or_else(|| nodes.split_once(','))?;
+    let number = part("fvip")?;
     Some(format!("https://rr{number}---{node}.googlevideo.com/{path}"))
 }
 
@@ -573,6 +579,11 @@ mod tests {
             "https://rr3---sn-uzak.googlevideo.com/videoplayback?id=1&mn=sn-yakin%2Csn-uzak&fvip=3"
         );
         assert_eq!(fallback_url("https://x.googlevideo.com/v?mn=sn-tek&fvip=3"), None);
+        let piece = "https://rr1---sn-yakin.googlevideo.com/videoplayback/id/1/mn/sn-yakin,sn-uzak/fvip/4/file/seg.ts";
+        assert_eq!(
+            fallback_url(piece).unwrap(),
+            "https://rr4---sn-uzak.googlevideo.com/videoplayback/id/1/mn/sn-yakin,sn-uzak/fvip/4/file/seg.ts"
+        );
     }
 
     /// Verilen şarkılarda YouTube hangi kaliteleri sunuyor? `TINI_SARKILAR=kimlik,kimlik`

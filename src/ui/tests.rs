@@ -1811,3 +1811,131 @@ fn resim_onarim() {
     narrow.app.mending.state = Repair::Failed("GitHub adresine ulaşılamadı: io: Bilinen böyle bir ana bilgisayar yok".into());
     narrow.shot("ilk-yarim");
 }
+
+/// Gerçek pencerede gerçek klip: görüntü yerinde mi, sese uyuyor mu, kapanınca bellek dönüyor mu?
+#[test]
+#[ignore = "internet ister, kısa süre pencere açar"]
+fn klip_penceresi() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let size = vec2(1280.0, 800.0);
+    let mut stage = Stage::new("klip", size, |s| s.theme = Theme::Dark);
+    let events = winit::event_loop::EventLoop::builder().with_any_thread(true).build().unwrap();
+    let attributes = winit::window::Window::default_attributes()
+        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 800))
+        .with_position(winit::dpi::PhysicalPosition::new(0, 0))
+        .with_decorations(false)
+        .with_visible(false);
+    #[expect(deprecated, reason = "döngüyü çalıştırmadan pencere açmanın tek yolu")]
+    let window = std::rc::Rc::new(events.create_window(attributes).unwrap());
+    let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else { panic!() };
+    let handle = HWND(handle.hwnd.get() as *mut _);
+    // SAFETY: pencere bu thread'in. En arkada dursun, odağı almasın.
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        SetWindowPos(handle, Some(HWND_BOTTOM), 0, 0, 0, 0, flags).unwrap();
+    }
+    stage.app.clip.window = Some(handle);
+    let context = softbuffer::Context::new(window.clone()).unwrap();
+    let mut surface = softbuffer::Surface::new(&context, window.clone()).unwrap();
+    surface.resize(1280.try_into().unwrap(), 800.try_into().unwrap()).unwrap();
+    let folder = PathBuf::from(std::env::var_os("TINI_RESIM").expect("TINI_RESIM"));
+    let mut run = |stage: &mut Stage, seconds: f64, photo: &str| {
+        let until = Instant::now() + Duration::from_secs_f64(seconds);
+        while Instant::now() < until {
+            stage.frame();
+            let mut buffer = surface.buffer_mut().unwrap();
+            buffer.copy_from_slice(&stage.canvas);
+            buffer.present().unwrap();
+            // SAFETY: bu thread'in mesajları.
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if !photo.is_empty() {
+            crate::video::photo(handle, &folder.join(format!("klip-{photo}.png")));
+        }
+    };
+    let memory = |what: &str| println!("bellek, {what}: {:.0} MB", crate::video::memory());
+
+    stage.app.query = "Kenan Doğulu Ara Beni Lütfen".into();
+    go(&mut stage, Action::Search);
+    go(&mut stage, Action::SearchKind(crate::api::Kind::Songs));
+    stage.settle();
+    stage.clicks(pos2(600.0, 200.0), 2);
+    stage.wait("ses", |app| app.phase == Phase::Playing || matches!(app.phase, Phase::Failed(_)));
+    stage.app.apply(Action::PlayerPage(true));
+    run(&mut stage, 2.0, "kapak");
+    memory("klipsiz");
+    let key = |key| {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    };
+    stage.events.push(key(egui::Key::V));
+    run(&mut stage, 0.3, "yukleniyor");
+    let asked = Instant::now();
+    while stage.app.clip.player.status() != crate::video::Status::Ready {
+        assert!(asked.elapsed() < Duration::from_secs(20), "klip açılmadı");
+        run(&mut stage, 0.1, "");
+    }
+    println!("klip {:.1} sn'de geldi; ses başka videodan: {}", asked.elapsed().as_secs_f32(), stage.app.active_seconds().is_some());
+    for _ in 0..6 {
+        run(&mut stage, 1.0, "");
+        println!("ses {:.2}, klip {:.2}", stage.app.position(), stage.app.clip.player.position());
+    }
+    run(&mut stage, 0.1, "klip");
+    memory("klip açık");
+    let apart = stage.app.position() - stage.app.clip.player.position();
+    assert!(apart.abs() < 0.1, "klip sesten {apart} sn ayrı");
+
+    stage.app.apply(Action::VideoTheater(true));
+    run(&mut stage, 0.6, "genis");
+    // Klibin üstüne açılanlar altında kalmamalı.
+    stage.point(pos2(742.0, 91.0));
+    run(&mut stage, 1.2, "ipucu");
+    stage.click(pos2(975.0, 764.0), PointerButton::Primary);
+    run(&mut stage, 0.6, "menu");
+    stage.events.push(key(egui::Key::Escape));
+    stage.point(pos2(640.0, 700.0));
+    run(&mut stage, 0.6, "menu-kapali");
+    stage.app.apply(Action::Seek(120.0));
+    let jumped = Instant::now();
+    run(&mut stage, 0.5, "");
+    while (stage.app.position() - stage.app.clip.player.position()).abs() > 0.1 || stage.app.phase != Phase::Playing {
+        assert!(jumped.elapsed() < Duration::from_secs(12), "klip atlayamadı: {}", stage.app.clip.player.position());
+        run(&mut stage, 0.1, "");
+    }
+    println!("atladıktan {:.1} sn sonra ses {:.2}, klip {:.2}", jumped.elapsed().as_secs_f32(), stage.app.position(), stage.app.clip.player.position());
+    run(&mut stage, 0.1, "atlama");
+    stage.app.apply(Action::VideoTheater(false));
+    stage.app.apply(Action::Toggle);
+    run(&mut stage, 1.5, "duruyor");
+    let still = stage.app.clip.player.position();
+    run(&mut stage, 0.5, "");
+    assert!((stage.app.clip.player.position() - still).abs() < 0.05, "ses durdu, klip akıyor");
+    stage.app.apply(Action::Toggle);
+
+    stage.app.apply(Action::PlayerPage(false));
+    run(&mut stage, 1.0, "sayfa-kapali");
+    run(&mut stage, 23.0, "");
+    assert_eq!(stage.app.clip.player.status(), crate::video::Status::Empty);
+    memory("klip kapandı");
+    stage.app.apply(Action::PlayerPage(true));
+    run(&mut stage, 5.0, "dondu");
+    println!("dönünce ses {:.2}, klip {:.2}", stage.app.position(), stage.app.clip.player.position());
+    stage.app.apply(Action::VideoMode(false));
+    let back = Instant::now();
+    while stage.app.phase != Phase::Playing {
+        assert!(back.elapsed() < Duration::from_secs(15), "şarkının kendisine dönülmedi: {:?}", stage.app.phase);
+        run(&mut stage, 0.1, "");
+    }
+    println!("şarkının kendi sesi {:.1} sn'de döndü", back.elapsed().as_secs_f32());
+    run(&mut stage, 2.0, "kapatildi");
+    memory("klip düğmeden kapatıldı");
+}

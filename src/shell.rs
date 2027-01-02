@@ -91,6 +91,8 @@ pub trait Screen {
     /// Pencerenin geçen seferki yeri ve boyu.
     fn placement(&self) -> Option<memory::Window>;
     fn window_moved(&mut self, window: memory::Window);
+    /// Pencere simge durumuna küçüldü ya da saklandı.
+    fn out_of_sight(&mut self);
     /// Kapatma düğmesi pencereyi yalnızca saklasın mı?
     fn stays_in_tray(&self) -> bool;
     fn wish(&mut self) -> Option<Wish>;
@@ -262,7 +264,9 @@ impl<S: Screen> Shell<S> {
         {
             attributes = attributes
                 .with_decorations(false)
-                .with_undecorated_shadow(true);
+                .with_undecorated_shadow(true)
+                // Klip kendi küçük penceresinde, en üstte. Altını da çizmezsek o gidince eskisi kalır.
+                .with_clip_children(false);
         }
         #[cfg(target_os = "macos")]
         {
@@ -382,8 +386,7 @@ impl<S: Screen> Shell<S> {
             return event_loop.exit();
         };
         open.window.set_visible(false);
-        #[cfg(target_os = "macos")]
-        crate::video::hide_overlay();
+        self.screen.out_of_sight();
         open.hidden = true;
         open.output = None; // görünmeyen pencerenin resmi bellekte durmasın
         self.renderer.forget();
@@ -432,8 +435,7 @@ impl<S: Screen> Shell<S> {
         let (Some(width), Some(height), false) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height), away)
         else {
-            #[cfg(target_os = "macos")]
-            crate::video::hide_overlay();
+            self.screen.out_of_sight();
             let output = self.ctx.run_logic(&input, |ctx| self.screen.logic(ctx));
             let commands = output.viewport_commands.into_values().flatten().collect();
             return self.obey(event_loop, commands);

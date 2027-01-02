@@ -1,10 +1,9 @@
-//! macOS donanım hızlandırmalı şarkı videosu (klip) çözücü ve AVFoundation köprüsü.
+//! Şarkının videosu (klip): akışını bulan ortak kod ve iki sistemin oynatıcısı.
 //!
-//! Ses her zamanki gibi Tını'nın kendi ses motorundan (EQ, hız, ses eşitleme, spektrum)
-//! çalar; video ise sessiz `AVPlayerLayer` olarak kapak alanına sıfır kopya ile yerleşip
-//! ses saatine kilitlenir.
+//! Ses her zamanki gibi Tını'nın kendi ses motorundan (ekolayzır, hız, ses eşitleme) çalar.
+//! Görüntüyü sistemin oynatıcısı sessizce, ekran kartında çözüp kapağın yerinde gösterir ve
+//! sesin saatine uyar: Windows'ta `MediaPlayer`, macOS'ta `AVPlayer`.
 
-use std::ffi::CString;
 use std::process::Command;
 
 use serde_json::Value;
@@ -15,6 +14,17 @@ use crate::repair::{self, Tool};
 use crate::resolver;
 use crate::session;
 
+#[cfg(windows)]
+#[path = "video/windows.rs"]
+mod imp;
+#[cfg(target_os = "macos")]
+#[path = "video/macos.rs"]
+mod imp;
+
+pub use imp::VideoPlayer;
+#[cfg(all(test, windows))]
+pub use imp::tests::{memory, photo};
+
 const USER_AGENT: &str = "Mozilla/5.0";
 
 /// Çözülen bir video akışı.
@@ -22,7 +32,7 @@ const USER_AGENT: &str = "Mozilla/5.0";
 pub struct ResolvedVideo {
     /// Video akışının ait olduğu YouTube video kimliği.
     pub video_id: String,
-    /// `AVPlayer`'a verilecek HLS (`.m3u8`) ya da doğrudan MP4 adresi.
+    /// Oynatıcıya verilecek HLS (`.m3u8`) listesinin adresi.
     pub url: String,
     pub user_agent: String,
     /// Asıl şarkının `id`sinden farklı bir klibe geçildi mi?
@@ -44,123 +54,20 @@ pub enum Status {
 /// Klip gerçekten yok. İnternet kesintisi gibi sorunlar kendi mesajıyla dönüyor ki yeniden denenebilsin.
 pub const NO_VIDEO: &str = "Bu şarkının videosu yok";
 
-unsafe extern "C" {
-    fn tini_macos_video_load(url: *const std::ffi::c_char, user_agent: *const std::ffi::c_char, start_secs: f64);
-    fn tini_macos_video_sync(
-        visible: i32,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        cx: f64,
-        cy: f64,
-        cw: f64,
-        ch: f64,
-        playing: i32,
-        audio_secs: f64,
-        speed: f64,
-    );
-    fn tini_macos_video_seek(secs: f64);
-    fn tini_macos_video_status() -> i32;
-    fn tini_macos_video_stop();
-}
-
-/// `AVPlayer` sarmalayıcısı. Yalnızca arayüz thread'inden çağrılır.
-pub struct VideoPlayer {
-    loaded_url: Option<String>,
-}
-
-impl Default for VideoPlayer {
-    fn default() -> Self {
-        Self { loaded_url: None }
-    }
-}
-
-impl VideoPlayer {
-    pub fn load(&mut self, url: &str, user_agent: &str, start_secs: f64) {
-        if self.loaded_url.as_deref() == Some(url) {
-            return;
-        }
-        let Ok(c_url) = CString::new(url) else { return };
-        let Ok(c_ua) = CString::new(user_agent) else { return };
-        self.loaded_url = Some(url.to_owned());
-        unsafe { tini_macos_video_load(c_url.as_ptr(), c_ua.as_ptr(), start_secs.max(0.0)) };
-    }
-
-    pub fn sync(
-        &self,
-        visible: bool,
-        rect: Option<egui::Rect>,
-        cutout: Option<egui::Rect>,
-        playing: bool,
-        audio_secs: f64,
-        speed: f32,
-    ) {
-        let (x, y, w, h) = match rect {
-            Some(r) if visible && r.width() > 2.0 && r.height() > 2.0 => {
-                (f64::from(r.left()), f64::from(r.top()), f64::from(r.width()), f64::from(r.height()))
-            }
-            _ => (0.0, 0.0, 0.0, 0.0),
-        };
-        let (cx, cy, cw, ch) = match (rect, cutout) {
-            (Some(r), Some(c)) if visible && r.intersects(c) => {
-                (f64::from(c.left()), f64::from(c.top()), f64::from(c.width()), f64::from(c.height()))
-            }
-            _ => (0.0, 0.0, 0.0, 0.0),
-        };
-        let show = i32::from(visible && w > 2.0 && h > 2.0);
-        unsafe {
-            tini_macos_video_sync(
-                show,
-                x,
-                y,
-                w,
-                h,
-                cx,
-                cy,
-                cw,
-                ch,
-                i32::from(playing),
-                audio_secs.max(0.0),
-                f64::from(speed).clamp(0.25, 3.0),
-            );
-        }
-    }
-
-    pub fn seek(&self, secs: f64) {
-        if self.loaded_url.is_some() {
-            unsafe { tini_macos_video_seek(secs.max(0.0)) };
-        }
-    }
-
-    pub fn status(&self) -> Status {
-        if self.loaded_url.is_none() {
-            return Status::Empty;
-        }
-        match unsafe { tini_macos_video_status() } {
-            1 => Status::Loading,
-            2 => Status::Ready,
-            3 => Status::Failed,
-            _ => Status::Empty,
-        }
-    }
-
-    pub fn stop(&mut self) {
-        if self.loaded_url.take().is_some() {
-            unsafe { tini_macos_video_stop() };
-        }
-    }
-}
-
-/// Pencere simge durumuna alındığında ya da saklandığında video katmanını gizleyip duraklatır.
-pub fn hide_overlay() {
-    unsafe { tini_macos_video_sync(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 1.0) };
-}
-
-impl Drop for VideoPlayer {
-    fn drop(&mut self) {
-        self.stop();
-    }
+/// Arayüzün o anki isteği: klip nerede, nasıl görünecek ve ses nerede?
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    /// Klibin pencere içindeki yeri; `None` ise görünmeyecek.
+    pub place: Option<egui::Rect>,
+    /// Üstünde duran menüler, ipuçları; klip oralarda görünmez.
+    pub holes: Vec<egui::Rect>,
+    /// Bir noktanın kaç piksel olduğu. macOS noktayla ölçüyor.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub scale: f32,
+    pub playing: bool,
+    /// Sesin saniyesi. Klip hep buna uyar, ses klibe uymaz.
+    pub audio: f64,
+    pub speed: f64,
 }
 
 /// Bir şarkı için en iyi müzik videosu akışını bulur (arka plan thread'inde çağır).
@@ -261,7 +168,7 @@ fn resolve_guest_hls(client: &Client, video_id: &str) -> Result<StreamCandidate,
     match best {
         Some(v) => Ok(StreamCandidate { url: v.url, width: v.width, height: v.height, seconds }),
         None => {
-            // Manifest çözülemezse doğrudan master HLS adresini AVPlayer'a ver.
+            // Uygun çeşit bulunamadıysa ana listeyi ver, oynatıcı kendisi seçsin.
             let (width, height) = best_adaptive_size(&page).unwrap_or((1280, 720));
             Ok(StreamCandidate { url: hls.to_owned(), width, height, seconds })
         }
@@ -295,7 +202,7 @@ fn resolve_yt_dlp_hls(client: &Client, video_id: &str) -> Result<StreamCandidate
     }
     let output = {
         let _reading = repair::IN_USE.read().unwrap_or_else(|e| e.into_inner());
-        cmd.output().map_err(|e| e.to_string())?
+        repair::quiet(&mut cmd).output().map_err(|e| e.to_string())?
     };
     if !output.status.success() {
         return Err("yt-dlp video bulamadı".into());
@@ -344,7 +251,7 @@ fn pick_best_hls_variant(manifest: &str) -> Option<HlsVariant> {
         if !url.starts_with("https://") {
             continue;
         }
-        // Apple VideoToolbox donanım çözücüsü için H.264 (avc1) tercih edilir.
+        // H.264'ü iki sistemde de her ekran kartı çözebiliyor.
         let is_h264 = attrs.contains("avc1");
         if !is_h264 {
             continue;
