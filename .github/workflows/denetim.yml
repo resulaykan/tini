@@ -1,0 +1,41 @@
+# Kod iki sistemde ortak: birinde yapılan değişiklik ötekini bozmuş mu, her gönderimde bakılır.
+name: Denetim
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  denetim:
+    name: ${{ matrix.sistem }}
+    runs-on: ${{ matrix.makine }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { sistem: Windows, makine: windows-latest }
+          - { sistem: macOS, makine: macos-latest }
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+      - name: Uyarılar
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Testler
+        run: cargo test --locked

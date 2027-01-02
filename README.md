@@ -1,6 +1,7 @@
 # Tını
 
-Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi.
+Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi. Windows ve macOS için; ikisi de
+aynı koddan derleniyor.
 
 ## Neler var?
 
@@ -10,13 +11,15 @@ Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi.
 - Şarkıya çift tık ya da solundaki oynat düğmesine tek tık başlatır, durdurur. Tek tık boştur.
 - Sanatçı ve albüm adları her ekranda tıklanır, kendi sayfasını açar; alttaki çubukta şarkının adı
   oynatıcı sayfasını açar. YouTube'un sayfa vermediği adlar düz yazı kalır.
-- Şarkıyla birlikte akan sözler; bir satıra tıklayınca oradan çalar. Yabancı sözlerin altında
-  istersen Türkçesi (sözlerin sağ altındaki düğme)
+- Şarkının videosu: oynatıcı sayfasında kapağın üstündeki "Şarkı / Video" düğmesi ya da `V`. Ses kesilmez,
+  görüntü ona uyar; yandaki düğme videoyu genişletir. Videosu olmayan şarkıda düğme kilitlidir.
+- Şarkıyla birlikte akan sözler; bir satıra tıklayınca oradan çalar. YouTube'da zamanlısı yoksa LRCLIB'e
+  bakılır. Yabancı sözleri istersen Türkçe gösterir, aslı altında kalır (sözlerin sağ altındaki düğme)
 - Çalma sırası (sürükle, temizle, liste olarak kaydet), radyo ve havaları, otomatik çalma, tekrar
 - Arama önerileri, karışık arama, podcast'ler, şarkı jeneriği, bağlantı kopyalama
 - Arama kutusuna YouTube ya da YouTube Music bağlantısı yapıştırma: şarkı, liste, albüm, sanatçı
 - Çaldıklarını YouTube geçmişine işler (Ayarlar > Oynatma'dan kapanır)
-- Klavyenin medya tuşları ve Windows'un ses göstergesinde şarkı bilgisi
+- Klavyenin medya tuşları; Windows'un ses göstergesinde, macOS'un "Şu An Çalan"ında şarkı bilgisi
 - Sesin çıkacağı aygıtı seçme: Tını kulaklıktan, oyun hoparlörden (Ayarlar > Ses)
 - Ses eşitleme, on bantlı ekolayzır ve şarkılar arası yumuşak geçiş (Ayarlar > Ses)
 - Hız ve ton: hazır Slowed ve Nightcore ya da kendi ayarın; uyku zamanlayıcı (ikisi de
@@ -27,17 +30,18 @@ Rust ile yazılmış, tarayıcı içermeyen kişisel YouTube Music istemcisi.
 - Sana özel karışıklar: bu ay en çok dinlediklerin, çoktandır açmadıkların ve benzerleri
 - Şarkılar yavaşlar ya da açılmazsa bunu fark edip tek düğmeyle yt-dlp'yi güncelleme
 - Kapatıp açınca sıra, şarkının saniyesi ve pencerenin yeri kaldığı gibi gelir
-- Saatin yanındaki simgenin kendi menüsü: çalan şarkı, kapağı ve düğmeleri
-- Pencere kapanınca saatin yanında çalışmaya devam etme, Windows'la birlikte başlama, çalan
+- Saatin yanındaki simgenin kendi menüsü: çalan şarkı, kapağı ve düğmeleri (macOS'ta menü çubuğunda)
+- Pencere kapanınca saatin yanında çalışmaya devam etme, bilgisayarla birlikte başlama, çalan
   şarkıyı Discord'da gösterme (Ayarlar > Uygulama)
-- Yeni sürümünü GitHub'dan kendisi çekip kurma
-- Koyu ve açık tema; "Otomatik" Windows'un seçimini izler. Altı vurgu rengi
-- İstersen donanım hızlandırma (Direct3D 11)
+- Yeni sürümünü GitHub'dan kendisi çekip kurma (şimdilik yalnızca Windows)
+- Koyu ve açık tema; "Otomatik" sistemin seçimini izler. Altı vurgu rengi
+- İstersen donanım hızlandırma (Windows'ta Direct3D 11, macOS'ta Metal)
 
 ## Gerekenler
 
-- Derlemek için: Rust ve Visual Studio C++ derleme araçları
-- Çalıştırmak için: 64 bit Windows 10 ya da 11. Girişsiz dinlemeye başka bir şey gerekmez. Google ile
+- Derlemek için: Rust; Windows'ta Visual Studio C++ derleme araçları, macOS'ta Xcode komut satırı
+  araçları (`xcode-select --install`)
+- Çalıştırmak için: 64 bit Windows 10 ya da 11, ya da Apple işlemcili bir Mac'te macOS 14 ve sonrası. Girişsiz dinlemeye başka bir şey gerekmez. Google ile
   giriş yapınca yt-dlp ve Node.js de gerekir; yoksa Tını kendisi kurar.
 
 YouTube bir şey değiştirince 256 kbps şarkılar açılmayabilir ya da ~4 saniyede açılabilir; düzeltmesi
@@ -46,7 +50,7 @@ düğmesi gösterir. Kendin bakmak için: Ayarlar > Uygulama > Şarkı bulucu.
 
 ### Başka bir bilgisayara göndermek
 
-Hazır dosya: <https://github.com/resulaykan/tini-indir/releases/latest/download/Tini.exe>
+Windows için hazır dosya: <https://github.com/resulaykan/tini-indir/releases/latest/download/Tini.exe>
 
 `powershell -ExecutionPolicy Bypass -File paketle.ps1` komutu `paket\Tini.exe` dosyasını üretir. O tek
 dosya yeter, Visual C++ dosyaları içinde. İlk açılışta kendini `%LOCALAPPDATA%\Programs\Tini`
@@ -64,11 +68,17 @@ değil `%LOCALAPPDATA%\Tini` klasöründe durduğu için onlar gitmez.
 - Kaldırmak için Tını'dan çıkıp `%LOCALAPPDATA%\Programs\Tini` ve `%LOCALAPPDATA%\Tini`
   klasörleriyle masaüstündeki kısayolu silmek yeter ("Windows açılınca başla" açıksa önce kapatılmalı).
 
+### macOS'a kurmak
+
+`./paketle-macos.sh` derler, `Tını.app` paketini hazırlar ve `/Applications` içine koyar; orada eskisi varsa
+yerine geçer, açıksa kapatır. Ayarların ve dinleme geçmişin `~/Library/Application Support/Tini` içinde
+durur. Aşağıda `%LOCALAPPDATA%\Tini` diye geçen her yer macOS'ta bu klasör.
+
 ### Yeni sürüm yayımlamak
 
 `Cargo.toml` içindeki `version` satırını büyüt, sonra:
 `powershell -ExecutionPolicy Bypass -File yayimla.ps1 -Not "Neler değişti"`. Betik paketi hazırlar ve
-herkese açık `tini-indir` deposuna koyar; kod bu gizli depoda kalır.
+`tini-indir` deposuna koyar; herkesteki Tını oraya bakıyor.
 
 Açık olan her Tını, başladıktan 20 saniye sonra ve 6 saatte bir oraya bakar. Yenisi varsa exe'nin
 yanına indirir, GitHub'ın yazdığı SHA-256 özetiyle karşılaştırır, çalıştığını dener ve eskisinin
@@ -111,6 +121,26 @@ Paket yalnızca yt-dlp'nin resmi adresinden iner, yayımlanan SHA-256 özetiyle 
   uzun süredir görülmeyenler silinir. Uygulama yeniden açılınca kapaklar oradan gelir. "Çıkış yap" klasörü
   boşaltır.
 
+## Şarkının videosu
+
+- Klip yalnızca istenince aranıyor: önce YouTube'un o şarkıya bağladığı klip, yoksa videolarda aynı ad ve
+  sanatçı (`video.rs`).
+- Ses hep Tını'nın kendi oynatıcısından çalıyor; ekolayzır, hız ve ses eşitleme videoda da işliyor.
+  Görüntüyü sistemin oynatıcısı sessizce ekran kartında çözüyor ve sesin saatine uyuyor.
+- Windows'ta klip, pencerenin içinde ayrı küçük bir pencerede. Üstüne açılan menülerin yerinde o
+  pencereye delik açılıyor (`video/windows.rs`), yoksa menüler altında kalırdı.
+- Sayfadan çıkınca klip durur, 20 saniye sonra da kapanıp belleğini bırakır. Açıkken Görev Yöneticisi'nde
+  ~25 MB fazla görünür.
+
+## İki sistem, tek kod
+
+Uygulamanın neredeyse tamamı ortak. Sisteme göre değişen işlerin her birinin ortak bir yüzü ve altında iki
+dosyası var: örneğin `tray.rs` ve `tray/windows.rs`, `tray/macos.rs`. Yeni bir özellik ortak dosyalara
+yazılınca ikisine birden geliyor; yalnızca sistemle konuşan kısım iki kez yazılıyor.
+
+Her gönderimde GitHub kodu hem Windows'ta hem macOS'ta derleyip sınıyor
+(`.github/workflows/denetim.yml`); biri ötekini bozarsa orada görünür.
+
 ## Kullanım
 
 - `cargo run --release` ya da doğrudan bir aramayla: `cargo run --release -- daft punk`
@@ -119,7 +149,7 @@ Paket yalnızca yt-dlp'nin resmi adresinden iner, yayımlanan SHA-256 özetiyle 
 - Kısayollar: Boşluk oynat/duraklat, Ctrl+← ve Ctrl+→ önceki/sonraki, Ctrl+F arama, Esc ya da farenin yan
   tuşu geri
 - Sitedeki harfler de çalışır: `J` sonraki, `K` önceki, `H` ve `L` 10 saniye geri/ileri, `M` sesi kapat,
-  `S` karıştır, `R` tekrar, `Q` oynatıcı sayfası, `/` arama
+  `S` karıştır, `R` tekrar, `Q` oynatıcı sayfası, `V` video, `/` arama
 
 ## Ayarlar
 
@@ -175,6 +205,9 @@ satırlar gider, şarkının adı ve hesabın gitmez. Üyeliksiz günde 5000 har
 şarkı demek. Ayarlar > Oynatma'daki kutuya e-posta adresini yazarsan hak günde 50.000 harfe çıkar; o
 zaman adresin de her istekte MyMemory'ye gider. Çevrilenler `%LOCALAPPDATA%\Tini\ceviriler` içinde
 saklanır, ikinci kez sorulmaz.
+
+**Zamanlı sözler** önce YouTube'dan isteniyor. Orada yoksa şarkının adı, sanatçısı, albümü ve süresi LRCLIB
+adlı açık söz arşivine soruluyor; hesabın ve kim olduğun gitmiyor.
 
 **Sana özel karışıklar** dinleme istatistiklerinden bilgisayarında hesaplanır. Bir karışık en az beş
 şarkı bulunca belirir, dinledikçe çoğalır.
@@ -233,10 +266,13 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `solver.rs` | YouTube'un karıştırdığı adresi çözen küçük Node programı | Süreçlerle konuşma, `static` + `Mutex` |
 | `repair.rs` | yt-dlp ile Node'u kurma, yt-dlp'yi güncelleme | Özet doğrulama, yarıda kalsa da bozulmayan kurulum |
 | `update.rs` | Tını'nın yeni sürümünü kurma | Çalışan bir exe'yi değiştirme |
-| `install.rs` | İndirilen dosyanın kendini kurması, masaüstü kısayolu | COM arayüzleri |
-| `mark.rs`, `build.rs` | Tını'nın simgesi, exe'nin içine de girer | Derleme betiği, ikili dosya biçimi |
+| `install.rs` | İndirilen dosyanın kendini kurması, masaüstü kısayolu (Windows) | COM arayüzleri |
+| `mark.rs`, `build.rs` | Tını'nın simgesi, exe'nin içine de girer; macOS köprüsünü derleme | Derleme betiği, ikili dosya biçimi |
 | `login.rs` | Giriş penceresi, oturumu yenileme | Ayrı süreç, `Arc` + `Mutex` ile paylaşma |
+| `brave.rs` | Brave'deki oturumla giriş (yalnızca macOS) | Dosya biçimi okuma, şifre çözme |
 | `media.rs` | Klavyenin medya tuşları | WinRT, geri çağırma (callback) |
+| `video.rs` | Şarkının klibini bulma | Yedekli arama, HLS listeleri |
+| `video/windows.rs`, `video/macos.rs` | Klibi gösterip sese uydurma | Olaylar, kapatma sırası, `Drop` |
 | `tray.rs` | Saatin yanındaki simge, uygulamanın tek kopya çalışması | Win32 penceresi, `thread_local` |
 | `flyout.rs` | O simgenin menüsü: yuvarlak köşeli, gölgeli küçük pencere | Saydam pencere, `Drop` ile geri verme |
 | `discord.rs` | Discord uygulamasıyla konuşma | Named pipe, ikili mesaj biçimi |
@@ -249,6 +285,7 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `tempo.rs` | Hız ve ton değiştirme | Dalgaları kesip üst üste ekleme (WSOLA) |
 | `spectrum.rs` | Görselleştiricinin çubukları | Hızlı Fourier dönüşümü |
 | `app.rs` | Durum ve kurallar | `enum` ile mesajlaşma |
+| `app/clip.rs` | Klibi açma, kapatma, gizleme | Ne zaman bırakılacağını bilmek |
 | `app/library.rs` | Hesapta değişiklik yapan işler | Önce göster, olmazsa geri al |
 | `app/listening.rs` | Kaldığın yer, dinleme sayacı, uyku zamanlayıcı | Zamanla ilgili durum, `Instant` |
 | `app/waking.rs` | Alarm çalınca olanlar | Yedek plan, sesi yavaşça açma |
@@ -259,7 +296,7 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `memory.rs` | Sıranın ve pencerenin hatırlanması | Yarım kalmayan dosya yazma |
 | `stats.rs` | Dinleme günlüğü ve özetleri | `HashMap`, gruplama, takvim hesabı |
 | `mixes.rs` | Sana özel karışıklar | Sıralama, süzme, puanlama |
-| `autostart.rs` | Windows'la birlikte başlama | Kayıt defteri |
+| `autostart.rs` | Bilgisayarla birlikte başlama | Kayıt defteri, LaunchAgent |
 | `feed.rs` | Raflı sayfaların (ana sayfa, sanatçı…) ayrıştırılması | `enum` ile veri modelleme |
 | `settings.rs` | Ayar dosyası | `Default`, bozuk veriye dayanıklılık |
 | `theme.rs` | Koyu ve açık renkler | `thread_local`, `Cell` |
@@ -267,8 +304,10 @@ ekle. `path`, `circle` ve `rect` okunuyor; yollarda `M L H V C A Z` komutları v
 | `covers.rs` | Kapakları indirme, boyutlama, renk seçme | İş kuyruğu, thread havuzu |
 | `shell.rs` | Pencere ve olay döngüsü | Trait'ler, generic'ler, olay döngüsü |
 | `raster.rs` | Üçgenleri piksele çevirme | Dilimler, sabit hesaplar, performans |
-| `gpu.rs` | Aynı üçgenleri Direct3D 11 ile çizme | COM, `unsafe`, gölgelendirici |
-| `fonts.rs` | Windows yazı tipleri | Bellek eşleme, `unsafe` |
+| `gpu.rs` | Aynı üçgenleri Direct3D 11 ya da Metal ile çizme | COM, `unsafe`, gölgelendirici |
+| `strips.rs`, `pages.rs` | macOS'ta pencereye yazma ve belleği geri verme | Ortak bellek, kendi ayırıcını yazma |
+| `macos/` | macOS ile konuşan Objective-C köprüsü | Rust'tan C işlevi çağırma |
+| `fonts.rs` | Sistemin yazı tipleri | Bellek eşleme, `unsafe` |
 | `icons.rs` | `icons/` klasöründeki SVG simgeleri okuyup piksele çevirme | Metin ayrıştırma, `include_str!`, uzaklıkla çizim |
 
 Okumaya `app.rs` ile başla, sonra `api.rs`; `player.rs` en zoru, sona bırak.
